@@ -464,7 +464,9 @@ export default function App() {
     } catch (err) {
       if (err instanceof ApiRequestError && err.code === 'conflict' && err.conflictPerson) {
         setView({ mode: 'edit', person: err.conflictPerson });
-        setError('This contact changed in another session. The latest version is loaded; review it and save again.');
+        setError(
+          'This contact changed in another session. The latest version is loaded; review it and save again.',
+        );
       } else if (err instanceof ApiRequestError && err.details) {
         const mapped: Record<string, string> = {};
         for (const d of err.details) {
@@ -881,7 +883,9 @@ export default function App() {
         <section className="editor">
           <h2>{view.mode === 'edit' ? 'Edit contact' : 'New contact'}</h2>
           <PersonForm
-            key={view.mode === 'edit' ? `${view.person.id}:${view.person.updated_at}` : 'new-person'}
+            key={
+              view.mode === 'edit' ? `${view.person.id}:${view.person.updated_at}` : 'new-person'
+            }
             initial={view.mode === 'edit' ? view.person : undefined}
             submitting={submitting}
             serverErrors={serverErrors}
