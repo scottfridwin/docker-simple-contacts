@@ -529,14 +529,6 @@ components:
           maxItems: 25
           items: { type: string, maxLength: 64 }
         is_favorite: { type: boolean }
-        updated_at:
-          type: string
-          format: date-time
-          description: Optional expected last-modified timestamp for optimistic concurrency
-        updated_at:
-          type: string
-          format: date-time
-          description: Optional expected last-modified timestamp for optimistic concurrency
         is_owner: { type: boolean, readOnly: true }
         owner_display_name: { type: string, nullable: true, readOnly: true }
         created_at: { type: string, format: date-time }
