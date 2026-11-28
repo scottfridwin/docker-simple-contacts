@@ -142,6 +142,14 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*Pe
 	if err != nil {
 		return nil, nil, err
 	}
+	if in.ExpectedUpdatedAtSet {
+		if in.ExpectedUpdatedAt == nil {
+			return nil, nil, &ConflictError{Current: current}
+		}
+		if !current.UpdatedAt.Equal(*in.ExpectedUpdatedAt) {
+			return nil, nil, &ConflictError{Current: current}
+		}
+	}
 
 	before := *current
 	applyUpdate(current, in)
@@ -158,6 +166,9 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*Pe
 		return current, nil, nil
 	}
 
+	if in.ExpectedUpdatedAtSet {
+		current.ExpectedUpdatedAt = in.ExpectedUpdatedAt
+	}
 	updated, err := s.repo.Update(ctx, id, current)
 	if err == nil {
 		// Ownership doesn't change from an edit; carry it over rather than

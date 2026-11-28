@@ -19,13 +19,21 @@ export class ApiRequestError extends Error {
   code: string;
   status: number;
   details?: ValidationDetail[];
+  conflictPerson?: Person;
 
-  constructor(status: number, code: string, message: string, details?: ValidationDetail[]) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: ValidationDetail[],
+    conflictPerson?: Person,
+  ) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = status;
     this.code = code;
     this.details = details;
+    this.conflictPerson = conflictPerson;
   }
 }
 
@@ -62,11 +70,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!res.ok) {
     const err = body?.error ?? {};
+    const rawDetails = err.details;
+    const validationDetails = Array.isArray(rawDetails)
+      ? (rawDetails as ValidationDetail[])
+      : undefined;
+    const conflictPerson =
+      err.code === 'conflict' &&
+      rawDetails &&
+      typeof rawDetails === 'object' &&
+      'person' in rawDetails
+        ? (rawDetails.person as Person)
+        : undefined;
     throw new ApiRequestError(
       res.status,
       err.code ?? 'error',
       err.message ?? 'Request failed',
-      Array.isArray(err.details) ? (err.details as ValidationDetail[]) : undefined,
+      validationDetails,
+      conflictPerson,
     );
   }
 

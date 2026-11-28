@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -120,6 +121,13 @@ func (h *personHandler) update(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, person.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not_found", "person not found", nil)
+		return
+	}
+	var conflict *person.ConflictError
+	if errors.As(err, &conflict) {
+		writeError(w, http.StatusConflict, "conflict", "person changed since it was loaded", map[string]interface{}{
+			"person": conflict.Current,
+		})
 		return
 	}
 	if err != nil {
@@ -267,6 +275,7 @@ func decodeUpdate(w http.ResponseWriter, r *http.Request) (person.UpdateInput, e
 		"nickname": {}, "pronouns": {}, "birthdate": {},
 		"emails": {}, "phone_numbers": {}, "addresses": {},
 		"organization": {}, "notes": {}, "custom_fields": {}, "labels": {}, "is_favorite": {},
+		"updated_at": {},
 	}
 	for key := range fields {
 		if _, ok := allowed[key]; !ok {
@@ -376,6 +385,19 @@ func decodeUpdate(w http.ResponseWriter, r *http.Request) (person.UpdateInput, e
 			return person.UpdateInput{}, errors.New("is_favorite must be a boolean")
 		}
 		in.IsFavoriteSet = true
+	}
+	if raw, ok := fields["updated_at"]; ok {
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return person.UpdateInput{}, errors.New("updated_at must be a timestamp string")
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, value)
+		if err != nil {
+			return person.UpdateInput{}, errors.New("updated_at must be a valid RFC3339 timestamp")
+		}
+		parsed = parsed.UTC()
+		in.ExpectedUpdatedAt = &parsed
+		in.ExpectedUpdatedAtSet = true
 	}
 	return in, nil
 }

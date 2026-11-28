@@ -451,6 +451,7 @@ export default function App() {
         notes: values.notes || undefined,
         custom_fields: values.custom_fields,
         labels: values.labels,
+        ...(view.mode === 'edit' ? { updated_at: view.person.updated_at } : {}),
       };
       if (view.mode === 'edit') {
         await updatePerson(view.person.id, payload);
@@ -461,7 +462,12 @@ export default function App() {
       await refresh();
       await refreshFavorites();
     } catch (err) {
-      if (err instanceof ApiRequestError && err.details) {
+      if (err instanceof ApiRequestError && err.code === 'conflict' && err.conflictPerson) {
+        setView({ mode: 'edit', person: err.conflictPerson });
+        setError(
+          'This contact changed in another session. The latest version is loaded; review it and save again.',
+        );
+      } else if (err instanceof ApiRequestError && err.details) {
         const mapped: Record<string, string> = {};
         for (const d of err.details) {
           mapped[d.field] = d.message;
@@ -535,10 +541,19 @@ export default function App() {
   const handleToggleFavorite = async (person: Person) => {
     setError(null);
     try {
-      await updatePerson(person.id, { is_favorite: !person.is_favorite });
+      await updatePerson(person.id, {
+        is_favorite: !person.is_favorite,
+        updated_at: person.updated_at,
+      });
       await refresh();
       await refreshFavorites();
     } catch (err) {
+      if (err instanceof ApiRequestError && err.code === 'conflict') {
+        await refresh();
+        await refreshFavorites();
+        setError('This contact changed in another session. The latest version has been loaded.');
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to update favorite');
     }
   };
@@ -868,6 +883,9 @@ export default function App() {
         <section className="editor">
           <h2>{view.mode === 'edit' ? 'Edit contact' : 'New contact'}</h2>
           <PersonForm
+            key={
+              view.mode === 'edit' ? `${view.person.id}:${view.person.updated_at}` : 'new-person'
+            }
             initial={view.mode === 'edit' ? view.person : undefined}
             submitting={submitting}
             serverErrors={serverErrors}

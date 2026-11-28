@@ -184,6 +184,10 @@ func (f *fakeStore) Update(_ context.Context, id uuid.UUID, p *person.Person) (*
 	if !ok || existing.DeletedAt != nil {
 		return nil, person.ErrNotFound
 	}
+	if p.ExpectedUpdatedAt != nil && !existing.UpdatedAt.Equal(*p.ExpectedUpdatedAt) {
+		current := *existing
+		return nil, &person.ConflictError{Current: &current}
+	}
 	cp := *p
 	cp.ID = id
 	cp.UpdatedAt = time.Now()
@@ -523,6 +527,67 @@ func TestFullCRUDFlow(t *testing.T) {
 	rec = doJSON(t, h, http.MethodGet, "/api/v1/persons/"+created.ID.String(), nil)
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("get after delete = %d, want 404", rec.Code)
+	}
+}
+
+func TestPatchReturnsConflictWithLatestPerson(t *testing.T) {
+	h, store := testRouter()
+	p, _, err := person.NewService(store).Create(context.Background(), person.CreateInput{
+		FirstName: "Ada",
+		LastName:  "Lovelace",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	latest := *store.items[p.ID]
+	latest.FirstName = "Augusta"
+	latest.UpdatedAt = time.Now().Add(time.Second)
+	store.items[p.ID] = &latest
+
+	rec := doJSON(t, h, http.MethodPatch, "/api/v1/persons/"+p.ID.String(), map[string]any{
+		"last_name":  "Byron",
+		"updated_at": p.UpdatedAt.Format(time.RFC3339Nano),
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+
+	var response struct {
+		Error struct {
+			Code    string `json:"code"`
+			Details struct {
+				Person person.Person `json:"person"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Error.Code != "conflict" {
+		t.Fatalf("code = %q, want conflict", response.Error.Code)
+	}
+	if response.Error.Details.Person.FirstName != "Augusta" {
+		t.Fatalf("latest first name = %q, want Augusta", response.Error.Details.Person.FirstName)
+	}
+}
+
+func TestPatchRejectsInvalidExpectedTimestamp(t *testing.T) {
+	h, store := testRouter()
+	p, _, err := person.NewService(store).Create(context.Background(), person.CreateInput{
+		FirstName: "Ada",
+		LastName:  "Lovelace",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := doJSON(t, h, http.MethodPatch, "/api/v1/persons/"+p.ID.String(), map[string]any{
+		"last_name":  "Byron",
+		"updated_at": "not-a-timestamp",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
 	}
 }
 

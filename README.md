@@ -254,6 +254,10 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
 - Base path: `/api/v1`
 - Endpoints: `POST/GET /persons`, `GET/PATCH/DELETE /persons/{id}`, `GET /persons/deleted`,
   `POST /persons/{id}/restore`, and `DELETE /persons/{id}/permanent`
+- Person updates may include `updated_at` as an optimistic-concurrency
+  precondition. A stale value returns `409 Conflict` with the latest Person in
+  `error.details.person`; clients should reload/review it instead of
+  overwriting the newer record.
 - Relationships: `GET/POST /persons/{id}/relationships`, `DELETE
   /persons/{id}/relationships/{relationshipId}`
 - Sharing: `GET/POST /persons/{id}/shares`, `DELETE /persons/{id}/shares/{shareId}`

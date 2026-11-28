@@ -609,13 +609,12 @@ changes or genuine product/UX tradeoffs rather than pure bug fixes.
 **Explicitly deferred** (raised with the user rather than unilaterally
 decided, since each is either a large cross-cutting change or a real
 product/UX tradeoff):
-- **Optimistic concurrency on `Person.Update`** - it's currently a blind
-  last-write-wins overwrite with no version/timestamp check. Sharing makes
-  genuinely concurrent edits from two different people to the same record a
-  normal occurrence now, not just a single-owner edge case. Fixing this
-  properly requires a real API contract change (409 on conflict) and,
-  more importantly, a UX decision for what the conflict experience should
-  look like (block and reload? overwrite anyway with a warning? merge?).
+- **Optimistic concurrency on `Person.Update`** - implemented with an optional
+  `updated_at` precondition. When supplied, the repository conditionally
+  updates the row and returns `409 Conflict` with the latest accessible Person
+  if the timestamp is stale. The UI reloads that latest Person and asks the
+  user to review and save again. Internal sync callers may omit the
+  precondition for compatibility.
 - **Enumeration via `CreateShare`'s differentiated error messages** - an
   owner can learn whether an arbitrary email has ever logged into this
   instance from the error returned. Fixing this by hiding the reason would

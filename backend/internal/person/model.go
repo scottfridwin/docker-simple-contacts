@@ -12,25 +12,26 @@ import (
 
 // Person is the single domain entity supported in v1.
 type Person struct {
-	ID           uuid.UUID                  `json:"id"`
-	FirstName    string                     `json:"first_name"`
-	MiddleNames  []string                   `json:"middle_names"`
-	LastName     string                     `json:"last_name"`
-	DisplayName  string                     `json:"display_name"`
-	Nickname     *string                    `json:"nickname,omitempty"`
-	Pronouns     *string                    `json:"pronouns,omitempty"`
-	Birthdate    *string                    `json:"birthdate,omitempty"`
-	Emails       []contactsync.LabeledValue `json:"emails"`
-	PhoneNumbers []contactsync.LabeledValue `json:"phone_numbers"`
-	Addresses    []contactsync.Address      `json:"addresses"`
-	Organization *contactsync.Organization  `json:"organization,omitempty"`
-	Notes        *string                    `json:"notes,omitempty"`
-	CustomFields map[string]any             `json:"custom_fields"`
-	Labels       []string                   `json:"labels"`
-	IsFavorite   bool                       `json:"is_favorite"`
-	CreatedAt    time.Time                  `json:"created_at"`
-	UpdatedAt    time.Time                  `json:"updated_at"`
-	DeletedAt    *time.Time                 `json:"deleted_at,omitempty"`
+	ID                uuid.UUID                  `json:"id"`
+	FirstName         string                     `json:"first_name"`
+	MiddleNames       []string                   `json:"middle_names"`
+	LastName          string                     `json:"last_name"`
+	DisplayName       string                     `json:"display_name"`
+	Nickname          *string                    `json:"nickname,omitempty"`
+	Pronouns          *string                    `json:"pronouns,omitempty"`
+	Birthdate         *string                    `json:"birthdate,omitempty"`
+	Emails            []contactsync.LabeledValue `json:"emails"`
+	PhoneNumbers      []contactsync.LabeledValue `json:"phone_numbers"`
+	Addresses         []contactsync.Address      `json:"addresses"`
+	Organization      *contactsync.Organization  `json:"organization,omitempty"`
+	Notes             *string                    `json:"notes,omitempty"`
+	CustomFields      map[string]any             `json:"custom_fields"`
+	Labels            []string                   `json:"labels"`
+	IsFavorite        bool                       `json:"is_favorite"`
+	CreatedAt         time.Time                  `json:"created_at"`
+	UpdatedAt         time.Time                  `json:"updated_at"`
+	DeletedAt         *time.Time                 `json:"deleted_at,omitempty"`
+	ExpectedUpdatedAt *time.Time                 `json:"-"`
 
 	// OwnerID is never serialized; it's only used internally to compute
 	// IsOwner/OwnerDisplayName for the current viewer.
@@ -64,35 +65,37 @@ type CreateInput struct {
 // UpdateInput is the payload accepted when patching a Person. Pointer fields and
 // the presence flags distinguish "field omitted" from "field explicitly set".
 type UpdateInput struct {
-	FirstName    *string
-	MiddleNames  *[]string
-	LastName     *string
-	Nickname     *string
-	Pronouns     *string
-	Birthdate    *string
-	Emails       *[]contactsync.LabeledValue
-	PhoneNumbers *[]contactsync.LabeledValue
-	Addresses    *[]contactsync.Address
-	Organization *contactsync.Organization
-	Notes        *string
-	CustomFields map[string]any
-	Labels       *[]string
-	IsFavorite   *bool
+	FirstName         *string
+	MiddleNames       *[]string
+	LastName          *string
+	Nickname          *string
+	Pronouns          *string
+	Birthdate         *string
+	Emails            *[]contactsync.LabeledValue
+	PhoneNumbers      *[]contactsync.LabeledValue
+	Addresses         *[]contactsync.Address
+	Organization      *contactsync.Organization
+	Notes             *string
+	CustomFields      map[string]any
+	Labels            *[]string
+	IsFavorite        *bool
+	ExpectedUpdatedAt *time.Time
 
-	FirstNameSet    bool
-	MiddleNamesSet  bool
-	LastNameSet     bool
-	NicknameSet     bool
-	PronounsSet     bool
-	BirthdateSet    bool
-	EmailsSet       bool
-	PhoneNumbersSet bool
-	AddressesSet    bool
-	OrganizationSet bool
-	NotesSet        bool
-	CustomFieldsSet bool
-	LabelsSet       bool
-	IsFavoriteSet   bool
+	FirstNameSet         bool
+	MiddleNamesSet       bool
+	LastNameSet          bool
+	NicknameSet          bool
+	PronounsSet          bool
+	BirthdateSet         bool
+	EmailsSet            bool
+	PhoneNumbersSet      bool
+	AddressesSet         bool
+	OrganizationSet      bool
+	NotesSet             bool
+	CustomFieldsSet      bool
+	LabelsSet            bool
+	IsFavoriteSet        bool
+	ExpectedUpdatedAtSet bool
 }
 
 // ListParams controls list filtering, sorting, and pagination.
