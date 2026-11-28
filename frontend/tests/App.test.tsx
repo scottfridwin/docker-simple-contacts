@@ -223,6 +223,58 @@ describe('App sync integration', () => {
     await waitFor(() => expect(mocks.updatePerson).toHaveBeenCalledTimes(1));
     const [, payload] = mocks.updatePerson.mock.calls[0];
     expect(payload.labels).toEqual([]);
+    expect(payload.updated_at).toBe('2026-01-01T00:00:00Z');
+  });
+
+  it('reloads the latest person and keeps edit mode after a save conflict', async () => {
+    const stalePerson = {
+      id: 'p1',
+      first_name: 'Ada',
+      middle_names: [],
+      last_name: 'Lovelace',
+      display_name: 'Ada Lovelace',
+      emails: [],
+      phone_numbers: [],
+      addresses: [],
+      custom_fields: {},
+      labels: [],
+      is_favorite: false,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    const latestPerson = {
+      ...stalePerson,
+      first_name: 'Augusta',
+      display_name: 'Augusta Lovelace',
+      updated_at: '2026-01-01T00:01:00Z',
+    };
+    mocks.listPersons.mockImplementation((params?: { favorite?: boolean }) =>
+      Promise.resolve(
+        params?.favorite
+          ? { data: [], page: 1, page_size: 25, total: 0, total_pages: 0 }
+          : { data: [stalePerson], page: 1, page_size: 25, total: 1, total_pages: 1 },
+      ),
+    );
+    mocks.updatePerson.mockImplementation(async () => {
+      const { ApiRequestError } = await import('../src/api');
+      throw new ApiRequestError(
+        409,
+        'conflict',
+        'person changed since it was loaded',
+        undefined,
+        latestPerson,
+      );
+    });
+
+    render(<App />);
+
+    await userEvent.click(await screen.findByRole('button', { name: /edit/i }));
+    await userEvent.clear(screen.getByLabelText(/last name/i));
+    await userEvent.type(screen.getByLabelText(/last name/i), 'Byron');
+    await userEvent.click(screen.getByRole('button', { name: /save/i }));
+
+    expect(await screen.findByText(/latest version is loaded/i)).toBeInTheDocument();
+    expect(await screen.findByDisplayValue('Augusta')).toBeInTheDocument();
   });
 
   it('enables save only after account changes and submits updated values', async () => {

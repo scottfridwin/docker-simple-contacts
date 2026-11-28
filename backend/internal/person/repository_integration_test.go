@@ -59,6 +59,7 @@ func TestRepositoryCRUD(t *testing.T) {
 		t.Errorf("unexpected record: %+v", got)
 	}
 
+	stale := *got
 	got.LastName = "Updated"
 	updated, err := repo.Update(ctx, created.ID, got)
 	if err != nil {
@@ -66,6 +67,21 @@ func TestRepositoryCRUD(t *testing.T) {
 	}
 	if updated.LastName != "Updated" {
 		t.Errorf("LastName = %q", updated.LastName)
+	}
+
+	stale.LastName = "Stale"
+	staleExpected := stale.UpdatedAt
+	stale.ExpectedUpdatedAt = &staleExpected
+	if _, err := repo.Update(ctx, created.ID, &stale); err == nil {
+		t.Fatal("stale conditional update succeeded, want ConflictError")
+	} else {
+		var conflict *ConflictError
+		if !errors.As(err, &conflict) {
+			t.Fatalf("stale update error = %v, want ConflictError", err)
+		}
+		if conflict.Current == nil || conflict.Current.LastName != "Updated" {
+			t.Fatalf("conflict current = %+v, want latest LastName Updated", conflict.Current)
+		}
 	}
 
 	list, total, err := repo.List(ctx, ListParams{Page: 1, PageSize: 25, SortField: "display_name", SortDesc: true})

@@ -121,7 +121,9 @@ export interface CreatePersonInput {
   is_favorite?: boolean;
 }
 
-export type UpdatePersonInput = Partial<CreatePersonInput>;
+export type UpdatePersonInput = Partial<CreatePersonInput> & {
+  updated_at?: string;
+};
 
 export interface ApiError {
   error: {

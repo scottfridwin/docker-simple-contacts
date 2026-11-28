@@ -153,6 +153,10 @@ func (m *memStore) Update(_ context.Context, id uuid.UUID, p *Person) (*Person, 
 	if !ok || existing.DeletedAt != nil {
 		return nil, ErrNotFound
 	}
+	if p.ExpectedUpdatedAt != nil && !existing.UpdatedAt.Equal(*p.ExpectedUpdatedAt) {
+		current := *existing
+		return nil, &ConflictError{Current: &current}
+	}
 	cp := *p
 	cp.ID = id
 	cp.UpdatedAt = time.Now()
@@ -714,6 +718,45 @@ func TestServiceEmitsSyncNotifications(t *testing.T) {
 // otherwise each side's harmless re-application looks like a fresh edit to
 // the other side, which re-exports it, which looks like a fresh edit back
 // again, forever.
+func TestServiceUpdateReturnsConflictForStaleTimestamp(t *testing.T) {
+	store := newMemStore()
+	notifier := &memNotifier{}
+	svc := NewService(store, notifier)
+
+	created, _, err := svc.Create(context.Background(), CreateInput{FirstName: "Ada", LastName: "Lovelace"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notifier.events = nil
+
+	stale := created.UpdatedAt
+	latest := *store.items[created.ID]
+	latest.FirstName = "Augusta"
+	latest.UpdatedAt = time.Now().Add(time.Second)
+	store.items[created.ID] = &latest
+
+	newLast := "Byron"
+	updated, _, err := svc.Update(context.Background(), created.ID, UpdateInput{
+		LastName:             &newLast,
+		LastNameSet:          true,
+		ExpectedUpdatedAt:    &stale,
+		ExpectedUpdatedAtSet: true,
+	})
+	if updated != nil {
+		t.Fatalf("updated = %+v, want nil on conflict", updated)
+	}
+	var conflict *ConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("error = %v, want ConflictError", err)
+	}
+	if conflict.Current == nil || conflict.Current.FirstName != "Augusta" {
+		t.Fatalf("conflict current = %+v, want latest Augusta Lovelace", conflict.Current)
+	}
+	if len(notifier.events) != 0 {
+		t.Fatalf("conflict raised sync notifications: %#v", notifier.events)
+	}
+}
+
 func TestServiceUpdateNoOpSkipsNotifyAndTimestampBump(t *testing.T) {
 	store := newMemStore()
 	notifier := &memNotifier{}

@@ -18,6 +18,16 @@ import (
 // ErrNotFound is returned when a Person does not exist or is soft-deleted.
 var ErrNotFound = errors.New("person not found")
 
+// ConflictError reports that a conditional update used a stale updated_at
+// value. Current contains the latest accessible version returned by the server.
+type ConflictError struct {
+	Current *Person
+}
+
+func (e *ConflictError) Error() string {
+	return "person changed since it was loaded"
+}
+
 // Repository provides persistence for Person records backed by PostgreSQL.
 type Repository struct {
 	pool *pgxpool.Pool
@@ -292,12 +302,26 @@ func (r *Repository) Update(ctx context.Context, id uuid.UUID, p *Person) (*Pers
 		RETURNING id, first_name, middle_names, last_name, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
 		          created_at, updated_at, deleted_at`
 	args := []any{id, p.FirstName, p.MiddleNames, p.LastName, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels}
+	if p.ExpectedUpdatedAt != nil {
+		q = strings.Replace(q, "WHERE id = $1 AND deleted_at IS NULL", "WHERE id = $1 AND deleted_at IS NULL AND updated_at = $17", 1)
+		args = append(args, *p.ExpectedUpdatedAt)
+	}
 	if ownerID, ok := authn.UserID(ctx); ok {
-		q = strings.Replace(q, "WHERE id = $1", "WHERE id = $1 AND (owner_id = $17 OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $17))", 1)
+		ownerPlaceholder := "$17"
+		if p.ExpectedUpdatedAt != nil {
+			ownerPlaceholder = "$18"
+		}
+		q = strings.Replace(q, "WHERE id = $1", "WHERE id = $1 AND (owner_id = "+ownerPlaceholder+" OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = "+ownerPlaceholder+"))", 1)
 		args = append(args, ownerID)
 	}
 	person, err := scanPerson(r.pool.QueryRow(ctx, q, args...))
 	if errors.Is(err, pgx.ErrNoRows) {
+		if p.ExpectedUpdatedAt != nil {
+			current, currentErr := r.GetAccessible(ctx, id)
+			if currentErr == nil {
+				return nil, &ConflictError{Current: current}
+			}
+		}
 		return nil, ErrNotFound
 	}
 	return person, err
