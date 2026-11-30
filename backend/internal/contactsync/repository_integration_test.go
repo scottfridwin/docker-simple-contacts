@@ -5,6 +5,7 @@ package contactsync
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"testing"
@@ -52,6 +53,107 @@ func createSyncTestPerson(t *testing.T, ctx context.Context, pool *pgxpool.Pool,
 	}
 	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM persons WHERE id = $1", id) })
 	return id
+}
+
+func TestRecordLinkBaselineIsolationAndConflicts(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+	ownerA := createSyncTestUser(t, ctx, pool, "baseline-owner-a")
+	ownerB := createSyncTestUser(t, ctx, pool, "baseline-owner-b")
+	personID := createSyncTestPerson(t, ctx, pool, ownerA)
+	accounts := NewRepository(pool)
+	links := NewRecordLinkRepository(pool)
+	accountA, err := accounts.Create(authn.WithUserID(ctx, ownerA), &Account{Provider: "google", ProviderAccountID: "baseline-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM sync_accounts WHERE id = $1", accountA.ID) })
+	accountB, err := accounts.Create(authn.WithUserID(ctx, ownerB), &Account{Provider: "google", ProviderAccountID: "baseline-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM sync_accounts WHERE id = $1", accountB.ID) })
+	for _, entry := range []struct {
+		account uuid.UUID
+		remote  string
+		value   string
+	}{{accountA.ID, "remote-a", `{"value":"a"}`}, {accountB.ID, "remote-b", `{"value":"b"}`}} {
+		if err := links.Upsert(ctx, &RecordLink{SyncAccountID: entry.account, PersonID: personID, RemoteID: entry.remote}); err != nil {
+			t.Fatal(err)
+		}
+		link, err := links.Get(ctx, entry.account, personID)
+		if err != nil || len(link.Baseline) != 0 || link.BaselineRevision != 0 {
+			t.Fatalf("new baseline = %+v, err=%v", link, err)
+		}
+		if err := links.SetBaseline(ctx, link.ID, link.BaselineRevision, json.RawMessage(entry.value)); err != nil {
+			t.Fatal(err)
+		}
+		if err := links.SetBaseline(ctx, link.ID, link.BaselineRevision, json.RawMessage(`{"value":"stale"}`)); !errors.Is(err, ErrBaselineConflict) {
+			t.Fatalf("stale write = %v", err)
+		}
+	}
+	a, err := links.GetByRemoteID(ctx, accountA.ID, "remote-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := links.Upsert(ctx, &RecordLink{SyncAccountID: accountA.ID, PersonID: personID, RemoteID: "remote-a"}); err != nil {
+		t.Fatal(err)
+	}
+	same, err := links.Get(ctx, accountA.ID, personID)
+	if err != nil || string(same.Baseline) != `{"value": "a"}` || same.BaselineRevision != a.BaselineRevision {
+		t.Fatalf("same link baseline = %+v, err=%v", same, err)
+	}
+	if err := links.Upsert(ctx, &RecordLink{SyncAccountID: accountA.ID, PersonID: personID, RemoteID: "replacement"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := links.Upsert(ctx, &RecordLink{SyncAccountID: accountA.ID, PersonID: personID, RemoteID: "remote-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := links.SetBaseline(ctx, a.ID, a.BaselineRevision, json.RawMessage(`{"value":"stale"}`)); !errors.Is(err, ErrBaselineConflict) {
+		t.Fatalf("write after replacement = %v", err)
+	}
+	a, err = links.Get(ctx, accountA.ID, personID)
+	if err != nil || len(a.Baseline) != 0 {
+		t.Fatalf("replacement baseline = %+v, err=%v", a, err)
+	}
+	b, err := links.Get(ctx, accountB.ID, personID)
+	if err != nil || string(b.Baseline) != `{"value": "b"}` {
+		t.Fatalf("other account baseline = %+v, err=%v", b, err)
+	}
+	for _, invalid := range []json.RawMessage{nil, json.RawMessage(`null`), json.RawMessage(`[]`), json.RawMessage(`{`)} {
+		if err := links.SetBaseline(ctx, a.ID, a.BaselineRevision, invalid); err == nil {
+			t.Fatalf("accepted invalid baseline %q", invalid)
+		}
+	}
+	results := make(chan error, 2)
+	for _, value := range []string{`{"value":"first"}`, `{"value":"second"}`} {
+		go func(value string) {
+			results <- links.SetBaseline(ctx, a.ID, a.BaselineRevision, json.RawMessage(value))
+		}(value)
+	}
+	successes, conflicts := 0, 0
+	for range 2 {
+		err := <-results
+		if err == nil {
+			successes++
+		} else if errors.Is(err, ErrBaselineConflict) {
+			conflicts++
+		} else {
+			t.Fatal(err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("concurrent writes: %d successes, %d conflicts", successes, conflicts)
+	}
+	if _, err := pool.Exec(ctx, "DELETE FROM sync_record_links WHERE id = $1", a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := links.Upsert(ctx, &RecordLink{SyncAccountID: accountA.ID, PersonID: personID, RemoteID: "remote-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := links.SetBaseline(ctx, a.ID, a.BaselineRevision, json.RawMessage(`{"value":"stale"}`)); !errors.Is(err, ErrBaselineConflict) {
+		t.Fatalf("write after deletion and recreation = %v", err)
+	}
 }
 
 // TestRepositoryListLinkedToPerson guards the cross-owner sync fan-out

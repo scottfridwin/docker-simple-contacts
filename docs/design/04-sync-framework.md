@@ -263,6 +263,8 @@ that exercises the real `Adapter.Sync()` against a real Postgres-backed
   modification timestamp or a 3-way baseline, which neither Postgres
   (`persons.updated_at` is one timestamp per row) nor the Google People API
   (`metadata.updateTime` is one timestamp per contact) currently provide.
-  Implementing that baseline (e.g. a synced-field snapshot on
-  `sync_record_links`) is a bigger follow-up, not attempted here.
+  `sync_record_links` provides nullable per-account baseline storage and a
+  revision-checked write API; replacing a remote link clears its baseline.
+  Existing links start without a baseline. No sync adapter uses this storage
+  yet, so conflict behavior is unchanged until reconciliation is implemented.
 
