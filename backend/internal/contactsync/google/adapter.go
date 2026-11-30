@@ -418,15 +418,6 @@ func (a *Adapter) UpsertRecord(ctx context.Context, session contactsync.AuthSess
 	}
 	values.Set("updatePersonFields", updateFields)
 	updated, err := a.updateContact(ctx, session.AccessToken, record, current.ETag, values)
-	if isETagConflict(err) {
-		// The contact changed on Google's side between our read of its etag
-		// above and this update - re-read the now-current etag and retry
-		// once instead of failing the whole sync run.
-		if refetched, refetchErr := a.getContact(ctx, session.AccessToken, record.ExternalID); refetchErr == nil {
-			current = refetched
-			updated, err = a.updateContact(ctx, session.AccessToken, record, current.ETag, values)
-		}
-	}
 	if err != nil {
 		return contactsync.ProviderRecord{}, err
 	}
@@ -2696,15 +2687,6 @@ func quotaWindowResetWait(body []byte) (time.Duration, bool) {
 		return wait, true
 	}
 	return 0, false
-}
-
-// isETagConflict reports whether err is Google's "person.etag is different
-// than the current person.etag" FAILED_PRECONDITION response, which happens
-// when the contact changed remotely between our read of its etag and our
-// update using it - retryable by re-reading the etag and trying once more.
-func isETagConflict(err error) bool {
-	var apiErr *apiError
-	return errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest && strings.Contains(apiErr.Body, "FAILED_PRECONDITION")
 }
 
 // groupResolverFor returns the cached groupResolver for session's Google

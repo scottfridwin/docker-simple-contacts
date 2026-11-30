@@ -289,6 +289,8 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
   email address or phone number. Otherwise a separate contact is created.
 - Concurrent edits use record timestamps; without a common field-level
   baseline, changes to different fields are not always preserved.
+  If Google reports an ETag conflict during an update, sync reports the
+  failure instead of retrying the stale payload over the newer contact.
 - `custom_fields` sync bidirectionally with Google Contacts as `userDefined`
   entries: the key is used verbatim as the Google label, values are
   stringified on export and type-sniffed (number/boolean/string) back on
