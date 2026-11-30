@@ -1132,6 +1132,13 @@ func TestServiceCreateShare(t *testing.T) {
 	}
 }
 
+func TestRepositoryCreateShareRejectsBlankRecipient(t *testing.T) {
+	repo := NewRepository(nil)
+	if _, err := repo.CreateShare(context.Background(), uuid.New(), "  "); !errors.Is(err, ErrShareUserNotFound) {
+		t.Fatalf("blank recipient: got %v, want ErrShareUserNotFound", err)
+	}
+}
+
 func TestServiceCreateShareValidationMapping(t *testing.T) {
 	svc := NewService(newMemStore())
 	ctx := context.Background()
