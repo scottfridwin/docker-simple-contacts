@@ -291,6 +291,9 @@ func (s *Service) DeleteRelationship(ctx context.Context, personID, relationship
 // given set. Used by sync adapters to reconcile relationships pulled from an
 // external provider on each sync.
 func (s *Service) ReplaceRelationships(ctx context.Context, personID uuid.UUID, desired []RelationshipInput) error {
+	if _, err := s.repo.GetByID(ctx, personID); err != nil {
+		return err
+	}
 	return s.repo.ReplaceRelationships(ctx, personID, desired)
 }
 
@@ -354,7 +357,8 @@ func (s *Service) DeletePhoto(ctx context.Context, personID uuid.UUID) error {
 // view+edit access to personID. Only the owner may share a Person -
 // re-sharing a Person already shared with you is not permitted.
 func (s *Service) CreateShare(ctx context.Context, personID uuid.UUID, email string) (*Share, ValidationErrors, error) {
-	if _, err := s.repo.GetByID(ctx, personID); err != nil {
+	current, err := s.repo.GetByID(ctx, personID)
+	if err != nil {
 		return nil, nil, err
 	}
 	if strings.TrimSpace(email) == "" {
@@ -375,6 +379,9 @@ func (s *Service) CreateShare(ctx context.Context, personID uuid.UUID, email str
 	}
 	if errors.Is(err, ErrTooManyShares) {
 		return nil, ValidationErrors{{Field: "email", Message: ErrTooManyShares.Error()}}, nil
+	}
+	if err == nil {
+		s.notify(ctx, contactsync.ChangeKindUpdated, current)
 	}
 	return share, nil, err
 }

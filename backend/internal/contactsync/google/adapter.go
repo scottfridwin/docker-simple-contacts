@@ -90,6 +90,7 @@ type personService interface {
 }
 
 var errLeaveShare = errors.New("leaving share after google deletion")
+var errPartialSync = errors.New("partial google sync")
 
 type photoPersonService interface {
 	GetPhoto(context.Context, uuid.UUID) ([]byte, string, string, *time.Time, error)
@@ -395,20 +396,27 @@ func (a *Adapter) UpsertRecord(ctx context.Context, session contactsync.AuthSess
 		if err := a.postJSON(ctx, session.AccessToken, "/people:createContact", payload, &created); err != nil {
 			return contactsync.ProviderRecord{}, err
 		}
+		var fieldErrors []error
 		if err := a.reconcileMemberships(ctx, session.AccessToken, resolver, created.ResourceName, created, record); err != nil {
-			a.logger.Warn("failed to sync google group memberships for new contact", "external_id", created.ResourceName, "error", err)
+			fieldErrors = append(fieldErrors, fmt.Errorf("syncing google group memberships: %w", err))
 		}
-		if err := a.reconcilePhotoPayload(ctx, session, created.ResourceName, record); err != nil {
-			a.logger.Warn("failed to sync google photo for new contact", "external_id", created.ResourceName, "error", err)
+		if photo := record.Fields["photo"]; photo.Value != nil {
+			if err := a.reconcilePhotoPayload(ctx, session, created.ResourceName, record); err != nil {
+				fieldErrors = append(fieldErrors, fmt.Errorf("syncing google photo: %w", err))
+			}
 		}
-		return toProviderRecord(created, resolver), nil
+		return toProviderRecord(created, resolver), errors.Join(fieldErrors...)
 	}
 	current, err := a.getContact(ctx, session.AccessToken, record.ExternalID)
 	if err != nil {
 		return contactsync.ProviderRecord{}, err
 	}
 	values := url.Values{}
-	values.Set("updatePersonFields", googleUpdatePersonFields)
+	updateFields := googleUpdatePersonFields
+	if !fieldIsSet(record.Fields, "relations") {
+		updateFields = strings.Replace(updateFields, ",relations", "", 1)
+	}
+	values.Set("updatePersonFields", updateFields)
 	updated, err := a.updateContact(ctx, session.AccessToken, record, current.ETag, values)
 	if isETagConflict(err) {
 		// The contact changed on Google's side between our read of its etag
@@ -422,13 +430,17 @@ func (a *Adapter) UpsertRecord(ctx context.Context, session contactsync.AuthSess
 	if err != nil {
 		return contactsync.ProviderRecord{}, err
 	}
+	var fieldErrors []error
 	if err := a.reconcileMemberships(ctx, session.AccessToken, resolver, record.ExternalID, current, record); err != nil {
-		a.logger.Warn("failed to sync google group memberships", "external_id", record.ExternalID, "error", err)
+		fieldErrors = append(fieldErrors, fmt.Errorf("syncing google group memberships: %w", err))
 	}
-	if err := a.reconcilePhotoPayload(ctx, session, record.ExternalID, record); err != nil {
-		a.logger.Warn("failed to sync google photo", "external_id", record.ExternalID, "error", err)
+	photo := record.Fields["photo"]
+	if photo.Value != nil || hasCustomGooglePhoto(current.Photos) {
+		if err := a.reconcilePhotoPayload(ctx, session, record.ExternalID, record); err != nil {
+			fieldErrors = append(fieldErrors, fmt.Errorf("syncing google photo: %w", err))
+		}
 	}
-	return toProviderRecord(updated, resolver), nil
+	return toProviderRecord(updated, resolver), errors.Join(fieldErrors...)
 }
 
 // updateContact sends one updateContact PATCH using the given etag.
@@ -502,7 +514,16 @@ func (a *Adapter) Sync(ctx context.Context, account contactsync.Account, job con
 	// any group renamed/created/deleted directly in Google Contacts since.
 	defer a.groupCaches.Delete(session.ProviderAccountID)
 
-	if job.PersonID != uuid.Nil {
+	pullBeforeJob := job.PersonID != uuid.Nil && (job.Kind == contactsync.ChangeKindCreated || job.Kind == contactsync.ChangeKindUpdated)
+	if pullBeforeJob {
+		if _, err := a.people.Get(ctx, job.PersonID); errors.Is(err, person.ErrNotFound) {
+			a.logger.Info("skipping sync job for inaccessible person", "account_id", account.ID, "person_id", job.PersonID)
+			return nil
+		} else if err != nil {
+			return a.markAccountFailed(ctx, &account, fmt.Errorf("checking access to person %s: %w", job.PersonID, err))
+		}
+	}
+	if job.PersonID != uuid.Nil && !pullBeforeJob {
 		if err := a.syncLocalJob(ctx, account.ID, session, job); err != nil {
 			return a.markAccountFailed(ctx, &account, err)
 		}
@@ -518,6 +539,12 @@ func (a *Adapter) Sync(ctx context.Context, account contactsync.Account, job con
 		return a.markAccountFailed(ctx, &account, err)
 	}
 
+	if pullBeforeJob {
+		if err := a.syncLocalJob(ctx, account.ID, session, job); err != nil {
+			return a.markAccountFailed(ctx, &account, err)
+		}
+	}
+
 	if fullPull {
 		if err := a.exportLocal(ctx, &account, session); err != nil {
 			if errors.Is(err, errLeaveShare) {
@@ -527,10 +554,12 @@ func (a *Adapter) Sync(ctx context.Context, account contactsync.Account, job con
 		}
 	}
 
-	now := time.Now().UTC()
-	account.LastSyncedAt = &now
-	account.LastError = nil
-	account.Status = "connected"
+	if fullPull || account.LastError == nil || !strings.HasPrefix(*account.LastError, errPartialSync.Error()+":") {
+		now := time.Now().UTC()
+		account.LastSyncedAt = &now
+		account.LastError = nil
+		account.Status = "connected"
+	}
 	if _, err := a.accounts.UpdateSyncState(ctx, &account); err != nil {
 		return fmt.Errorf("updating sync account state: %w", err)
 	}
@@ -540,15 +569,18 @@ func (a *Adapter) Sync(ctx context.Context, account contactsync.Account, job con
 
 // remoteIDFor returns the remote resource name already linked to a person on
 // this specific sync account, or "" if none is known yet.
-func (a *Adapter) remoteIDFor(ctx context.Context, accountID, personID uuid.UUID) string {
+func (a *Adapter) remoteIDFor(ctx context.Context, accountID, personID uuid.UUID) (string, error) {
 	if a.links == nil {
-		return ""
+		return "", nil
 	}
 	link, err := a.links.Get(ctx, accountID, personID)
-	if err != nil {
-		return ""
+	if errors.Is(err, contactsync.ErrLinkNotFound) {
+		return "", nil
 	}
-	return link.RemoteID
+	if err != nil {
+		return "", fmt.Errorf("loading google link for person %s: %w", personID, err)
+	}
+	return link.RemoteID, nil
 }
 
 // personIDForRemote returns the person already linked to a remote record on
@@ -557,30 +589,49 @@ func (a *Adapter) remoteIDFor(ctx context.Context, accountID, personID uuid.UUID
 // match) even when its own contacts_local_id tag is stale or missing -
 // without this check, such a record would otherwise look "unlinked" and get
 // recreated as a duplicate Person on every sync.
-func (a *Adapter) personIDForRemote(ctx context.Context, accountID uuid.UUID, remoteID string) (uuid.UUID, bool) {
+func (a *Adapter) personIDForRemote(ctx context.Context, accountID uuid.UUID, remoteID string) (uuid.UUID, bool, error) {
 	if a.links == nil {
-		return uuid.Nil, false
+		return uuid.Nil, false, nil
 	}
 	link, err := a.links.GetByRemoteID(ctx, accountID, remoteID)
-	if err != nil {
-		return uuid.Nil, false
+	if errors.Is(err, contactsync.ErrLinkNotFound) {
+		return uuid.Nil, false, nil
 	}
-	return link.PersonID, true
+	if err != nil {
+		return uuid.Nil, false, fmt.Errorf("loading google link for remote %s: %w", remoteID, err)
+	}
+	return link.PersonID, true, nil
 }
 
 // linkRecord records (or updates) which remote resource a person maps to on
 // this specific sync account.
-func (a *Adapter) linkRecord(ctx context.Context, accountID, personID uuid.UUID, remoteID string) {
+func (a *Adapter) linkRecord(ctx context.Context, accountID, personID uuid.UUID, remoteID string) error {
 	if a.links == nil || personID == uuid.Nil || strings.TrimSpace(remoteID) == "" {
-		return
+		return nil
 	}
 	if err := a.links.Upsert(ctx, &contactsync.RecordLink{
 		SyncAccountID: accountID,
 		PersonID:      personID,
 		RemoteID:      remoteID,
 	}); err != nil {
-		a.logger.Error("google sync linkRecord: failed to persist remote link", "account_id", accountID, "person_id", personID, "remote_id", remoteID, "error", err)
+		return fmt.Errorf("persisting google link for person %s and remote %s: %w", personID, remoteID, err)
 	}
+	return nil
+}
+
+func (a *Adapter) linkWrittenRecord(ctx context.Context, accountID, personID uuid.UUID, record contactsync.ProviderRecord) error {
+	if a.links == nil || personID == uuid.Nil || strings.TrimSpace(record.Record.ExternalID) == "" {
+		return nil
+	}
+	updatedAt := extractUpdatedAt(record)
+	link := &contactsync.RecordLink{SyncAccountID: accountID, PersonID: personID, RemoteID: record.Record.ExternalID}
+	if !updatedAt.IsZero() {
+		link.RemoteUpdatedAt = &updatedAt
+	}
+	if err := a.links.Upsert(ctx, link); err != nil {
+		return fmt.Errorf("persisting written google link for person %s and remote %s: %w", personID, record.Record.ExternalID, err)
+	}
+	return nil
 }
 
 // pendingRelationship defers relationship reconciliation for a person until
@@ -598,11 +649,10 @@ type pendingRelationship struct {
 // relationships can't be populated by the plain Person.Snapshot()/
 // personToRecord() path - they require a database join, not just the
 // person's own row.
-func (a *Adapter) attachRelationsForExport(ctx context.Context, personID uuid.UUID, updatedAt time.Time, record contactsync.Record) contactsync.Record {
+func (a *Adapter) attachRelationsForExport(ctx context.Context, personID uuid.UUID, updatedAt time.Time, record contactsync.Record) (contactsync.Record, error) {
 	views, err := a.people.ListRelationships(ctx, personID)
 	if err != nil {
-		a.logger.Warn("failed to load relationships for export", "person_id", personID, "error", err)
-		return record
+		return record, fmt.Errorf("loading relationships for person %s: %w", personID, err)
 	}
 	relations := make([]contactsync.LabeledValue, 0, len(views))
 	for _, v := range views {
@@ -612,23 +662,23 @@ func (a *Adapter) attachRelationsForExport(ctx context.Context, personID uuid.UU
 		relations = append(relations, contactsync.LabeledValue{Label: string(v.Type), Value: v.RelatedPersonName})
 	}
 	record.Fields["relations"] = contactsync.FieldState{IsSet: true, Value: relations, UpdatedAt: updatedAt}
-	return record
+	return record, nil
 }
 
-func (a *Adapter) attachPhotoForExport(ctx context.Context, personID uuid.UUID, record contactsync.Record) contactsync.Record {
+func (a *Adapter) attachPhotoForExport(ctx context.Context, personID uuid.UUID, record contactsync.Record) (contactsync.Record, error) {
 	store, ok := a.people.(photoPersonService)
 	if !ok {
-		return record
+		return record, nil
 	}
 	data, mimeType, hash, updatedAt, err := store.GetPhoto(ctx, personID)
 	if err != nil {
-		if !errors.Is(err, person.ErrNotFound) {
-			a.logger.Warn("failed to load local person photo", "person_id", personID, "error", err)
-		}
-		return record
+		return record, fmt.Errorf("loading photo for person %s: %w", personID, err)
 	}
 	if len(data) == 0 {
-		return record
+		if updatedAt != nil {
+			record.Fields["photo"] = contactsync.FieldState{IsSet: true, Value: nil, UpdatedAt: *updatedAt}
+		}
+		return record, nil
 	}
 	if mimeType == "" {
 		mimeType = http.DetectContentType(data)
@@ -647,7 +697,18 @@ func (a *Adapter) attachPhotoForExport(ctx context.Context, personID uuid.UUID, 
 		},
 		UpdatedAt: derefTime(updatedAt),
 	}
-	return record
+	return record, nil
+}
+
+func (a *Adapter) prepareForExport(ctx context.Context, p *person.Person, record contactsync.Record) (contactsync.Record, error) {
+	var err error
+	if !sharedWithViewer(ctx, p) {
+		record, err = a.attachRelationsForExport(ctx, p.ID, p.UpdatedAt, record)
+		if err != nil {
+			return record, err
+		}
+	}
+	return a.attachPhotoForExport(ctx, p.ID, record)
 }
 
 func derefTime(v *time.Time) time.Time {
@@ -790,12 +851,11 @@ func relationshipAlreadyExists(existing []person.RelationshipView, relType perso
 // the information isn't lost. Entries already represented via the other
 // person's side (see relationshipAlreadyExists) are skipped to avoid
 // duplicate rows.
-func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID, fields map[string]contactsync.FieldState) {
+func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID, fields map[string]contactsync.FieldState) error {
 	raw := fieldLabeledValues(fields, "relations")
 	incoming, err := a.people.ListIncomingRelationships(ctx, personID)
 	if err != nil {
-		a.logger.Warn("failed to load incoming relationships for dedup", "person_id", personID, "error", err)
-		incoming = nil
+		return fmt.Errorf("loading incoming relationships for person %s: %w", personID, err)
 	}
 	inputs := make([]person.RelationshipInput, 0, len(raw))
 	for _, rel := range raw {
@@ -809,7 +869,11 @@ func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID
 		}
 		in := person.RelationshipInput{Type: relType}
 		var relatedID *uuid.UUID
-		if matches, err := a.people.FindByDisplayName(ctx, name); err == nil && len(matches) == 1 && matches[0].ID != personID {
+		matches, err := a.people.FindByDisplayName(ctx, name)
+		if err != nil {
+			return fmt.Errorf("looking up relationship for person %s: %w", personID, err)
+		}
+		if len(matches) == 1 && matches[0].ID != personID {
 			id := matches[0].ID
 			relatedID = &id
 			in.RelatedPersonID = &id
@@ -823,12 +887,16 @@ func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID
 		inputs = append(inputs, in)
 	}
 	if err := a.people.ReplaceRelationships(ctx, personID, inputs); err != nil {
-		a.logger.Warn("failed to reconcile relationships from google", "person_id", personID, "error", err)
+		return fmt.Errorf("reconciling relationships for person %s: %w", personID, err)
 	}
+	return nil
 }
 
 func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session contactsync.AuthSession, job contactsync.Job) error {
-	remoteID := a.remoteIDFor(ctx, accountID, job.PersonID)
+	remoteID, err := a.remoteIDFor(ctx, accountID, job.PersonID)
+	if err != nil {
+		return err
+	}
 	if job.Kind == contactsync.ChangeKindDeleted || job.Kind == contactsync.ChangeKindHardDeleted {
 		if _, err := a.people.Get(ctx, job.PersonID); err == nil {
 			a.logger.Info("skipping deletion for restored person", "account_id", accountID, "person_id", job.PersonID)
@@ -846,16 +914,33 @@ func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session
 		}
 		return fmt.Errorf("checking access to person %s: %w", job.PersonID, err)
 	}
-	record := snapshotToRecord(job.Snapshot)
-	if job.Kind == contactsync.ChangeKindRestored {
-		record = snapshotToRecord(current.Snapshot(current.OwnerID))
-	}
+	record := snapshotToRecord(current.Snapshot(current.OwnerID))
 	record.ExternalID = remoteID
-	record = a.attachRelationsForExport(ctx, job.Snapshot.ID, job.Snapshot.UpdatedAt, record)
-	record = a.attachPhotoForExport(ctx, job.Snapshot.ID, record)
+	record, err = a.prepareForExport(ctx, current, record)
+	if err != nil {
+		return err
+	}
 	providerRecord, err := a.UpsertRecord(ctx, session, record)
+	if providerRecord.Record.ExternalID != "" {
+		if linkErr := a.linkWrittenRecord(ctx, accountID, job.PersonID, providerRecord); linkErr != nil {
+			return errors.Join(err, linkErr)
+		}
+		return err
+	}
 	if err != nil {
 		var apiErr *apiError
+		if sharedWithViewer(ctx, current) && remoteID != "" && errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+			deleted, checkErr := a.remoteContactDeleted(ctx, session, remoteID)
+			if checkErr != nil {
+				return fmt.Errorf("%w: %w", errLeaveShare, checkErr)
+			}
+			if deleted {
+				if leaveErr := a.people.LeaveShare(ctx, current.ID); leaveErr != nil {
+					return fmt.Errorf("%w for person %s: %w", errLeaveShare, current.ID, leaveErr)
+				}
+				return nil
+			}
+		}
 		if job.Kind == contactsync.ChangeKindRestored && remoteID != "" && errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
 			deleted, checkErr := a.remoteContactDeleted(ctx, session, remoteID)
 			if checkErr != nil {
@@ -868,21 +953,18 @@ func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session
 				}
 				record.ExternalID = replacement
 				providerRecord, err = a.UpsertRecord(ctx, session, record)
-				if err != nil {
+				if err != nil && providerRecord.Record.ExternalID == "" {
 					return fmt.Errorf("recreating restored google contact for person %s: %w", job.PersonID, err)
 				}
-				if err := a.links.Upsert(ctx, &contactsync.RecordLink{
-					SyncAccountID: accountID, PersonID: job.PersonID, RemoteID: providerRecord.Record.ExternalID,
-				}); err != nil {
-					return fmt.Errorf("linking recreated google contact for person %s: %w", job.PersonID, err)
+				if linkErr := a.linkWrittenRecord(ctx, accountID, job.PersonID, providerRecord); linkErr != nil {
+					return errors.Join(err, fmt.Errorf("linking recreated google contact for person %s: %w", job.PersonID, linkErr))
 				}
-				return nil
+				return err
 			}
 		}
 		return err
 	}
-	a.linkRecord(ctx, accountID, job.PersonID, providerRecord.Record.ExternalID)
-	return nil
+	return a.linkRecord(ctx, accountID, job.PersonID, providerRecord.Record.ExternalID)
 }
 
 func (a *Adapter) findRestoredRemote(ctx context.Context, session contactsync.AuthSession, accountID, personID uuid.UUID) (string, error) {
@@ -925,6 +1007,7 @@ func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, 
 	seen := 0
 	fullPull := strings.TrimSpace(cursor) == ""
 	var pending []pendingRelationship
+	var mergeErrors []error
 	for {
 		// A single Sync() run - especially a large pull slowed by repeated
 		// 429 rate-limit backoff - can run far longer than the access
@@ -969,6 +1052,7 @@ func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, 
 					return current, seen, fullPull, err
 				}
 				a.logger.Error("failed to merge remote record, skipping", "account_id", accountID, "external_id", remote.Record.ExternalID, "error", err)
+				mergeErrors = append(mergeErrors, fmt.Errorf("merging google contact %s: %w", remote.Record.ExternalID, err))
 			}
 		}
 		current = page.NextCursor
@@ -980,7 +1064,12 @@ func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, 
 	// updated locally, so relationships that referenced a not-yet-synced
 	// contact earlier in this same run can now resolve correctly.
 	for _, p := range pending {
-		a.reconcileRelationships(ctx, p.PersonID, p.Fields)
+		if err := a.reconcileRelationships(ctx, p.PersonID, p.Fields); err != nil {
+			mergeErrors = append(mergeErrors, err)
+		}
+	}
+	if len(mergeErrors) > 0 {
+		return current, seen, fullPull, fmt.Errorf("%w: %w", errPartialSync, errors.Join(mergeErrors...))
 	}
 	return current, seen, fullPull, nil
 }
@@ -990,6 +1079,7 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 	page := 1
 	exported := 0
 	var deletedShared []uuid.UUID
+	var exportErrors []error
 	for {
 		// See the matching comment in pullRemote: a large export can run
 		// long enough for the access token to expire mid-run, so refresh
@@ -1005,7 +1095,11 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 			return fmt.Errorf("listing local persons for export: %w", err)
 		}
 		for i := range rows {
-			remoteID := a.remoteIDFor(ctx, accountID, rows[i].ID)
+			remoteID, err := a.remoteIDFor(ctx, accountID, rows[i].ID)
+			if err != nil {
+				exportErrors = append(exportErrors, err)
+				continue
+			}
 			isLinkedShare := remoteID != "" && sharedWithViewer(ctx, &rows[i])
 			if a.cfg.DryRun && isLinkedShare {
 				deleted, err := a.remoteContactDeleted(ctx, session, remoteID)
@@ -1017,12 +1111,22 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 					continue
 				}
 			}
-			record := a.attachRelationsForExport(ctx, rows[i].ID, rows[i].UpdatedAt, personToRecord(rows[i], remoteID))
-			record = a.attachPhotoForExport(ctx, rows[i].ID, record)
+			record := personToRecord(rows[i], remoteID)
+			record, err = a.prepareForExport(ctx, &rows[i], record)
+			if err != nil {
+				exportErrors = append(exportErrors, err)
+				continue
+			}
 			providerRecord, upsertErr := a.UpsertRecord(ctx, session, record)
+			if providerRecord.Record.ExternalID != "" {
+				if linkErr := a.linkWrittenRecord(ctx, accountID, rows[i].ID, providerRecord); linkErr != nil {
+					exportErrors = append(exportErrors, errors.Join(upsertErr, linkErr))
+					continue
+				}
+			}
 			if upsertErr != nil {
 				var apiErr *apiError
-				if isLinkedShare && errors.As(upsertErr, &apiErr) && apiErr.Status == http.StatusNotFound {
+				if providerRecord.Record.ExternalID == "" && isLinkedShare && errors.As(upsertErr, &apiErr) && apiErr.Status == http.StatusNotFound {
 					deleted, err := a.remoteContactDeleted(ctx, session, remoteID)
 					if err != nil {
 						return fmt.Errorf("%w: %w", errLeaveShare, err)
@@ -1037,9 +1141,9 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 				// other contact in this account - see the matching comment
 				// in pullRemote.
 				a.logger.Error("failed to export local contact, skipping", "account_id", accountID, "person_id", rows[i].ID, "error", upsertErr)
+				exportErrors = append(exportErrors, fmt.Errorf("exporting local contact %s: %w", rows[i].ID, upsertErr))
 				continue
 			}
-			a.linkRecord(ctx, accountID, rows[i].ID, providerRecord.Record.ExternalID)
 			exported++
 		}
 		if page*100 >= total || len(rows) == 0 {
@@ -1054,6 +1158,9 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 		}
 	}
 	a.logger.Info("google sync exported local contacts", "account_id", accountID, "count", exported)
+	if len(exportErrors) > 0 {
+		return fmt.Errorf("%w: %w", errPartialSync, errors.Join(exportErrors...))
+	}
 	return nil
 }
 
@@ -1070,38 +1177,63 @@ func (a *Adapter) remoteContactDeleted(ctx context.Context, session contactsync.
 }
 
 // findUnlinkedMatch looks for exactly one existing local Person with the
-// same first+last name as a Google contact that has no contacts_local_id
-// tag, so a contact that already exists on both sides before this account
-// was ever connected gets linked instead of duplicated. Only persons not
-// already linked to this account are considered, since a linked person's
-// Google copy would already carry its local_id tag. An ambiguous (more than
-// one) or absent match returns false, leaving the caller to create a new
-// Person as before.
-func (a *Adapter) findUnlinkedMatch(ctx context.Context, accountID uuid.UUID, remoteModel person.CreateInput) (*person.Person, bool) {
+// same first+last name and at least one email or phone number as a Google
+// contact without a contacts_local_id tag. Only unlinked candidates are
+// considered, and an ambiguous match is left unlinked.
+func (a *Adapter) findUnlinkedMatch(ctx context.Context, accountID uuid.UUID, remoteModel person.CreateInput) (*person.Person, bool, error) {
 	matches, err := a.people.FindByExactName(ctx, remoteModel.FirstName, remoteModel.LastName)
-	if err != nil || len(matches) == 0 {
-		a.logger.Info("google sync findUnlinkedMatch: no name matches", "account_id", accountID, "match_count", len(matches), "err", err)
-		return nil, false
+	if err != nil {
+		return nil, false, fmt.Errorf("finding local contacts by name: %w", err)
+	}
+	if len(matches) == 0 {
+		return nil, false, nil
 	}
 	var candidate *person.Person
 	excludedAlreadyLinked := 0
 	for i := range matches {
-		if a.remoteIDFor(ctx, accountID, matches[i].ID) != "" {
+		if !matchingContactDetails(matches[i], remoteModel) {
+			continue
+		}
+		remoteID, err := a.remoteIDFor(ctx, accountID, matches[i].ID)
+		if err != nil {
+			return nil, false, err
+		}
+		if remoteID != "" {
 			excludedAlreadyLinked++
 			continue
 		}
 		if candidate != nil {
 			a.logger.Info("google sync findUnlinkedMatch: ambiguous, multiple unlinked candidates", "account_id", accountID, "match_count", len(matches), "excluded_already_linked", excludedAlreadyLinked)
-			return nil, false
+			return nil, false, nil
 		}
 		candidate = &matches[i]
 	}
 	if candidate == nil {
-		a.logger.Info("google sync findUnlinkedMatch: all name matches already linked to this account", "account_id", accountID, "match_count", len(matches), "excluded_already_linked", excludedAlreadyLinked)
-		return nil, false
+		a.logger.Info("google sync findUnlinkedMatch: no eligible match", "account_id", accountID, "match_count", len(matches), "excluded_already_linked", excludedAlreadyLinked)
+		return nil, false, nil
 	}
 	a.logger.Info("google sync findUnlinkedMatch: matched", "account_id", accountID, "person_id", candidate.ID, "match_count", len(matches), "excluded_already_linked", excludedAlreadyLinked)
-	return candidate, true
+	return candidate, true, nil
+}
+
+func matchingContactDetails(local person.Person, remote person.CreateInput) bool {
+	for _, localEmail := range local.Emails {
+		for _, remoteEmail := range remote.Emails {
+			value := strings.TrimSpace(localEmail.Value)
+			if value != "" && strings.EqualFold(value, strings.TrimSpace(remoteEmail.Value)) {
+				return true
+			}
+		}
+	}
+	for _, localPhone := range local.PhoneNumbers {
+		for _, remotePhone := range remote.PhoneNumbers {
+			value := strings.TrimSpace(localPhone.Value)
+			if value != "" && value == strings.TrimSpace(remotePhone.Value) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, session contactsync.AuthSession, remote contactsync.ProviderRecord, pending *[]pendingRelationship) error {
@@ -1116,10 +1248,16 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 	// recreates a brand new Person - and does so again on every later sync,
 	// since the doomed recreate's own link write always loses to the
 	// existing (account_id, remote_id) row on a unique-constraint conflict.
-	if existingID, ok := a.personIDForRemote(ctx, accountID, remote.Record.ExternalID); ok {
+	existingID, linked, err := a.personIDForRemote(ctx, accountID, remote.Record.ExternalID)
+	if err != nil {
+		return err
+	}
+	if linked {
 		if existing, err := a.people.Get(ctx, existingID); err == nil {
 			a.logger.Info("google sync mergeRemoteRecord: matched existing local person by remote link", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", existing.ID, "tagged_local_id", localID)
 			return a.reconcileExisting(ctx, accountID, session, existing, remoteModel, remote, pending)
+		} else if !errors.Is(err, person.ErrNotFound) {
+			return fmt.Errorf("loading linked local person %s: %w", existingID, err)
 		}
 	}
 
@@ -1143,7 +1281,11 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 			// and aborts the whole sync run.
 			return nil
 		}
-		if match, ok := a.findUnlinkedMatch(ctx, accountID, remoteModel); ok {
+		match, ok, err := a.findUnlinkedMatch(ctx, accountID, remoteModel)
+		if err != nil {
+			return err
+		}
+		if ok {
 			a.logger.Info("google sync mergeRemoteRecord: reconciling against unlinked name match", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", match.ID)
 			return a.reconcileExisting(ctx, accountID, session, match, remoteModel, remote, pending)
 		}
@@ -1155,19 +1297,24 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 			return fmt.Errorf("creating local person from google record %s: %s", remote.Record.ExternalID, verrs.Error())
 		}
 		a.logger.Info("google sync mergeRemoteRecord: created new local person (no tag, no unlinked name match)", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", created.ID)
+		if err := a.linkRecord(ctx, accountID, created.ID, remote.Record.ExternalID); err != nil {
+			return err
+		}
 		*pending = append(*pending, pendingRelationship{PersonID: created.ID, Fields: remote.Record.Fields})
-		if err := a.reconcileRemotePhoto(ctx, session, created.ID, remote); err != nil {
-			a.logger.Warn("failed to store google photo for newly created person", "person_id", created.ID, "error", err)
+		if err := a.reconcileRemotePhoto(contactsync.WithSyncOrigin(ctx, accountID), session, created.ID, remote); err != nil {
+			return fmt.Errorf("storing google photo for new person %s: %w", created.ID, err)
 		}
-		record := a.attachRelationsForExport(ctx, created.ID, created.UpdatedAt, personToRecord(*created, remote.Record.ExternalID))
-		record = a.attachPhotoForExport(ctx, created.ID, record)
+		record, err := a.prepareForExport(ctx, created, personToRecord(*created, remote.Record.ExternalID))
+		if err != nil {
+			return err
+		}
 		out, upsertErr := a.UpsertRecord(ctx, session, record)
-		if upsertErr != nil {
-			a.logger.Error("google sync mergeRemoteRecord: failed to push newly-created person back to google, it will remain unlinked", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", created.ID, "error", upsertErr)
-			return upsertErr
+		if out.Record.ExternalID != "" {
+			if err := a.linkWrittenRecord(ctx, accountID, created.ID, out); err != nil {
+				return errors.Join(upsertErr, err)
+			}
 		}
-		a.linkRecord(ctx, accountID, created.ID, out.Record.ExternalID)
-		return nil
+		return upsertErr
 	}
 
 	local, err := a.people.Get(ctx, *localID)
@@ -1188,18 +1335,24 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 			return fmt.Errorf("creating local person for missing mapping: %s", verrs.Error())
 		}
 		a.logger.Info("google sync mergeRemoteRecord: tagged local_id not found locally, recreated", "account_id", accountID, "external_id", remote.Record.ExternalID, "missing_local_id", localID.String(), "person_id", created.ID)
+		if err := a.linkRecord(ctx, accountID, created.ID, remote.Record.ExternalID); err != nil {
+			return err
+		}
 		*pending = append(*pending, pendingRelationship{PersonID: created.ID, Fields: remote.Record.Fields})
-		if err := a.reconcileRemotePhoto(ctx, session, created.ID, remote); err != nil {
-			a.logger.Warn("failed to store google photo for recreated person", "person_id", created.ID, "error", err)
+		if err := a.reconcileRemotePhoto(contactsync.WithSyncOrigin(ctx, accountID), session, created.ID, remote); err != nil {
+			return fmt.Errorf("storing google photo for recreated person %s: %w", created.ID, err)
 		}
-		record := a.attachRelationsForExport(ctx, created.ID, created.UpdatedAt, personToRecord(*created, remote.Record.ExternalID))
-		record = a.attachPhotoForExport(ctx, created.ID, record)
+		record, err := a.prepareForExport(ctx, created, personToRecord(*created, remote.Record.ExternalID))
+		if err != nil {
+			return err
+		}
 		out, upsertErr := a.UpsertRecord(ctx, session, record)
-		if upsertErr != nil {
-			return upsertErr
+		if out.Record.ExternalID != "" {
+			if err := a.linkWrittenRecord(ctx, accountID, created.ID, out); err != nil {
+				return errors.Join(upsertErr, err)
+			}
 		}
-		a.linkRecord(ctx, accountID, created.ID, out.Record.ExternalID)
-		return nil
+		return upsertErr
 	}
 
 	a.logger.Info("google sync mergeRemoteRecord: matched existing local person by contacts_local_id tag", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", local.ID)
@@ -1226,20 +1379,49 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 	// it opportunistically. This also self-heals the link table for contacts
 	// that were synced before per-account link tracking existed (or just
 	// matched by name for the first time).
-	a.linkRecord(ctx, accountID, local.ID, remote.Record.ExternalID)
+	var lastWrittenAt *time.Time
+	if a.links != nil {
+		link, err := a.links.Get(ctx, accountID, local.ID)
+		if err != nil && !errors.Is(err, contactsync.ErrLinkNotFound) {
+			return fmt.Errorf("loading google link for person %s: %w", local.ID, err)
+		}
+		if err == nil && link.RemoteID == remote.Record.ExternalID {
+			lastWrittenAt = link.RemoteUpdatedAt
+		}
+	}
+	if err := a.linkRecord(ctx, accountID, local.ID, remote.Record.ExternalID); err != nil {
+		return err
+	}
 
 	remoteUpdatedAt := extractUpdatedAt(remote)
+	// PostgreSQL stores timestamps at microsecond precision.
+	ownRemoteWrite := lastWrittenAt != nil && !remoteUpdatedAt.Truncate(time.Microsecond).After(*lastWrittenAt)
+	if !remote.Record.Tombstone.Deleted && remote.Record.Fields["photo"].Value != nil {
+		if store, ok := a.people.(photoPersonService); ok {
+			data, _, _, photoUpdatedAt, err := store.GetPhoto(ctx, local.ID)
+			if err != nil {
+				return fmt.Errorf("loading local photo for person %s: %w", local.ID, err)
+			}
+			if len(data) == 0 && photoUpdatedAt == nil {
+				if err := a.reconcileRemotePhoto(contactsync.WithSyncOrigin(ctx, accountID), session, local.ID, remote); err != nil {
+					return fmt.Errorf("storing google photo for person %s: %w", local.ID, err)
+				}
+			}
+		}
+	}
 	if remote.Record.Tombstone.Deleted {
 		if remoteUpdatedAt.After(local.UpdatedAt) {
 			if err := a.people.Delete(contactsync.WithSyncOrigin(ctx, accountID), local.ID); err != nil && !errors.Is(err, person.ErrNotFound) {
 				return fmt.Errorf("deleting local person %s: %w", local.ID.String(), err)
 			}
 		} else {
-			record := a.attachRelationsForExport(ctx, local.ID, local.UpdatedAt, personToRecord(*local, remote.Record.ExternalID))
-			record = a.attachPhotoForExport(ctx, local.ID, record)
+			record, err := a.prepareForExport(ctx, local, personToRecord(*local, remote.Record.ExternalID))
+			if err != nil {
+				return err
+			}
 			out, upsertErr := a.UpsertRecord(ctx, session, record)
 			var apiErr *apiError
-			if upsertErr != nil && errors.As(upsertErr, &apiErr) && apiErr.Status == http.StatusNotFound {
+			if upsertErr != nil && out.Record.ExternalID == "" && errors.As(upsertErr, &apiErr) && apiErr.Status == http.StatusNotFound {
 				// The local edit is newer, so it should survive - but the
 				// resourceName it's linked to is already gone on Google's
 				// side (deleted, and by now possibly purged from Google's
@@ -1248,12 +1430,21 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 				// same way an unmapped tombstone is handled above (see
 				// TestMergeRemoteRecordSkipsUnknownTombstone).
 				record.ExternalID = ""
+				if a.links != nil {
+					replacement, err := a.findRestoredRemote(ctx, session, accountID, local.ID)
+					if err != nil {
+						return err
+					}
+					record.ExternalID = replacement
+				}
 				out, upsertErr = a.UpsertRecord(ctx, session, record)
 			}
-			if upsertErr != nil {
-				return upsertErr
+			if out.Record.ExternalID != "" {
+				if err := a.linkWrittenRecord(ctx, accountID, local.ID, out); err != nil {
+					return errors.Join(upsertErr, err)
+				}
 			}
-			a.linkRecord(ctx, accountID, local.ID, out.Record.ExternalID)
+			return upsertErr
 		}
 		return nil
 	}
@@ -1267,17 +1458,28 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 		if verrs.HasErrors() {
 			return fmt.Errorf("updating local person %s: %s", local.ID.String(), verrs.Error())
 		}
-		if err := a.reconcileRemotePhoto(ctx, session, local.ID, remote); err != nil {
-			a.logger.Warn("failed to store google photo for existing person", "person_id", local.ID, "error", err)
+		if !sharedWithViewer(ctx, local) {
+			*pending = append(*pending, pendingRelationship{PersonID: local.ID, Fields: remote.Record.Fields})
 		}
-		*pending = append(*pending, pendingRelationship{PersonID: local.ID, Fields: remote.Record.Fields})
+		if !ownRemoteWrite {
+			if err := a.reconcileRemotePhoto(contactsync.WithSyncOrigin(ctx, accountID), session, local.ID, remote); err != nil {
+				return fmt.Errorf("storing google photo for person %s: %w", local.ID, err)
+			}
+		}
 		return nil
 	}
 
 	if local.UpdatedAt.After(remoteUpdatedAt) {
-		record := a.attachRelationsForExport(ctx, local.ID, local.UpdatedAt, personToRecord(*local, remote.Record.ExternalID))
-		record = a.attachPhotoForExport(ctx, local.ID, record)
-		_, err := a.UpsertRecord(ctx, session, record)
+		record, err := a.prepareForExport(ctx, local, personToRecord(*local, remote.Record.ExternalID))
+		if err != nil {
+			return err
+		}
+		out, err := a.UpsertRecord(ctx, session, record)
+		if out.Record.ExternalID != "" {
+			if linkErr := a.linkWrittenRecord(ctx, accountID, local.ID, out); linkErr != nil {
+				return errors.Join(err, linkErr)
+			}
+		}
 		return err
 	}
 	return nil
@@ -1384,6 +1586,9 @@ func (a *Adapter) ensureSession(ctx context.Context, account *contactsync.Accoun
 
 func (a *Adapter) markAccountFailed(ctx context.Context, account *contactsync.Account, syncErr error) error {
 	message := syncErr.Error()
+	if account.LastError != nil && strings.HasPrefix(*account.LastError, errPartialSync.Error()+":") && !errors.Is(syncErr, errPartialSync) {
+		message = *account.LastError + "; subsequent sync error: " + message
+	}
 	account.LastError = &message
 	// Default to a generic failure. Only escalate to reconnect_required when
 	// the error is genuinely about missing/invalid/revoked OAuth credentials -
@@ -2116,7 +2321,7 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 	fields["is_favorite"] = contactsync.FieldState{IsSet: true, Value: isFavorite, UpdatedAt: updatedAt}
 	photoURL := ""
 	for _, photo := range in.Photos {
-		if strings.TrimSpace(photo.URL) != "" {
+		if !photo.Default && strings.TrimSpace(photo.URL) != "" {
 			photoURL = strings.TrimSpace(photo.URL)
 			break
 		}
@@ -2137,6 +2342,15 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 		},
 		ETag: in.ETag,
 	}
+}
+
+func hasCustomGooglePhoto(photos []googlePhoto) bool {
+	for _, photo := range photos {
+		if !photo.Default && strings.TrimSpace(photo.URL) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func toGooglePerson(record contactsync.Record, etag string) googlePerson {

@@ -294,6 +294,7 @@ paths:
           $ref: '#/components/responses/NotFound'
     post:
       summary: Share this person with another account by email (owner-only)
+      description: Creates the share and queues the contact for sync to the recipient's connected accounts.
       operationId: createShare
       requestBody:
         required: true
@@ -326,6 +327,7 @@ paths:
         schema: { type: string, format: uuid }
     delete:
       summary: Revoke a share (owner-only)
+      description: Removes the recipient's sync links without deleting the recipient's existing Google contacts.
       operationId: deleteShare
       responses:
         '204': { description: Deleted }

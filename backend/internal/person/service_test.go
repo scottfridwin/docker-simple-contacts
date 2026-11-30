@@ -1010,6 +1010,9 @@ func TestServiceRelationshipSymmetricTypesInvertToSameType(t *testing.T) {
 func TestServiceReplaceRelationshipsAndFindByDisplayName(t *testing.T) {
 	svc := NewService(newMemStore())
 	ctx := context.Background()
+	if err := svc.ReplaceRelationships(ctx, uuid.New(), nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("replacing relationships for a missing person: %v", err)
+	}
 	a, _, _ := svc.Create(ctx, CreateInput{FirstName: "A", LastName: "One"})
 	b, _, _ := svc.Create(ctx, CreateInput{FirstName: "B", LastName: "Two"})
 
@@ -1126,6 +1129,20 @@ func TestServiceCreateShare(t *testing.T) {
 	}
 	if shares, err := svc.ListShares(ctx, a.ID); err != nil || len(shares) != 0 {
 		t.Fatalf("ListShares after delete = %+v, err=%v", shares, err)
+	}
+}
+
+func TestServiceCreateShareNotifiesSync(t *testing.T) {
+	notifier := &memNotifier{}
+	svc := NewService(newMemStore(), notifier)
+	ctx := context.Background()
+	p, _, _ := svc.Create(ctx, CreateInput{FirstName: "A", LastName: "One"})
+	notifier.events = nil
+	if _, verrs, err := svc.CreateShare(ctx, p.ID, "friend@example.com"); err != nil || verrs.HasErrors() {
+		t.Fatalf("CreateShare: %v %v", verrs, err)
+	}
+	if len(notifier.events) != 1 || notifier.events[0].Snapshot.ID != p.ID || notifier.events[0].Kind != contactsync.ChangeKindUpdated {
+		t.Fatalf("share notification = %+v", notifier.events)
 	}
 }
 

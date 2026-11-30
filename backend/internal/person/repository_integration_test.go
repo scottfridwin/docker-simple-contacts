@@ -424,6 +424,17 @@ func TestRepositorySharing(t *testing.T) {
 	if _, _, err := svc.CreateShare(recipientCtx, created.ID, "share-stranger@example.com"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("recipient re-share via Service = %v, want ErrNotFound", err)
 	}
+	relatedName := "Owner relation"
+	if _, _, err := svc.CreateRelationship(ownerCtx, created.ID, RelationshipInput{Type: RelationSpouse, RelatedPersonName: &relatedName}); err != nil {
+		t.Fatalf("owner relationship: %v", err)
+	}
+	if err := svc.ReplaceRelationships(recipientCtx, created.ID, nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("recipient relationship replacement = %v, want ErrNotFound", err)
+	}
+	relations, err := svc.ListRelationships(ownerCtx, created.ID)
+	if err != nil || len(relations) != 1 {
+		t.Fatalf("owner relationship lost: %+v, %v", relations, err)
+	}
 
 	// Revoking the share removes access again.
 	if err := repo.DeleteShare(ownerCtx, created.ID, share.ID); err != nil {
@@ -431,6 +442,56 @@ func TestRepositorySharing(t *testing.T) {
 	}
 	if _, err := repo.GetAccessible(recipientCtx, created.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("recipient GetAccessible after revoke = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRevokedShareLinkMigration(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	owner, recipient, revoked := uuid.New(), uuid.New(), uuid.New()
+	for _, id := range []uuid.UUID{owner, recipient, revoked} {
+		if _, err := tx.Exec(ctx, `INSERT INTO users (id, subject) VALUES ($1, $2)`, id, id.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	personID := uuid.New()
+	if _, err := tx.Exec(ctx, `INSERT INTO persons (id, owner_id, first_name, last_name, display_name) VALUES ($1, $2, 'A', 'B', 'A B')`, personID, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO person_shares (person_id, shared_with_user_id) VALUES ($1, $2)`, personID, recipient); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uuid.UUID{owner, recipient, revoked} {
+		if _, err := tx.Exec(ctx, `INSERT INTO sync_accounts (id, owner_id, provider, provider_account_id) VALUES ($1, $1, 'google', $2)`, id, id.String()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO sync_record_links (sync_account_id, person_id, remote_id) VALUES ($1, $2, $3)`, id, personID, id.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	migration, err := os.ReadFile("../../migrations/000015_remove_revoked_share_links.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, string(migration)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id   uuid.UUID
+		want bool
+	}{{owner, true}, {recipient, true}, {revoked, false}} {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sync_record_links WHERE sync_account_id = $1 AND person_id = $2)`, tc.id, personID).Scan(&exists); err != nil {
+			t.Fatal(err)
+		}
+		if exists != tc.want {
+			t.Fatalf("link for %s exists = %v, want %v", tc.id, exists, tc.want)
+		}
 	}
 }
 

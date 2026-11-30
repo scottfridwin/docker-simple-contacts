@@ -219,19 +219,15 @@ fix; a full resync alone does not retry them.
 
 ## 7. New contact added in both locations - what decides "same person"?
 
-**FIXED (2026-09-10):** A new contact with no `contacts_local_id` tag now
-first tries an **exact first+last name match** against existing,
-not-yet-linked local contacts (`findUnlinkedMatch`/`FindByExactName`) before
-creating a duplicate. Exactly one match links the two; zero or more than one
-match (ambiguous) falls back to creating a new Person, same as before. This
-is intentionally a plain exact string match (case-sensitive, no fuzzy/
-similarity logic) - the same precedent already used for resolving Google's
-free-text relationship names.
+An untagged contact matches exactly one unlinked local candidate only if the
+first and last names match exactly and the contacts also share an email
+(case-insensitive) or an exactly matching phone number. No match or multiple
+eligible matches creates a separate Person instead of guessing.
 
 **Setup:** Add "Jane Doe" in the app. Separately (before any sync
 reconciles them, or on an account not yet connected when the local one was
 created) add a contact also named "Jane Doe" directly in Google Contacts,
-with no relationship to the local one.
+using the same email address as the local contact.
 
 **Expected:** The next pull matches the incoming "Jane Doe" to the existing
 local one instead of creating a duplicate (`reconcileExisting` runs exactly
@@ -239,11 +235,9 @@ as if `contacts_local_id` had already resolved to it), then applies the same
 last-write-wins comparison as any other already-linked contact. Result:
 **exactly one Jane Doe** in the app and exactly one in Google, now linked.
 
-**Not fixed / known limitation:** matching is strictly exact ("Jane Doe" vs
-"jane doe" or "Jane  Doe" with different whitespace won't match) and only
-considers first+last name, not nicknames/middle names/emails. An ambiguous
-case (two existing unlinked local contacts with the identical first+last
-name) still falls back to creating a duplicate rather than guessing.
+**Known limitation:** matching names and phone numbers is strictly exact.
+Name-only matches and ambiguous corroborated matches create separate contacts,
+which may require manual deduplication.
 
 **Verify:** `sync_record_links` has exactly one row for the pre-existing
 Person's ID; the Google contact carries `contacts_local_id` pointing at it;

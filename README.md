@@ -249,6 +249,10 @@ account also removes their share on the next sync, without
 deleting the owner's contact or Google copy. The recipient's sync links are
 removed; copies in any other connected Google accounts are not deleted.
 A later import of one of those copies can create a separate contact.
+Creating a share queues an update for the recipient's connected accounts.
+When the owner revokes a share, the recipient's links are removed without
+deleting the recipient's Google copies. Recipient sync does not modify the
+owner's relationships or overwrite relationships in the recipient's copy.
 A single contact can be shared with at most 50 accounts, and can
 have at most 50 relationships recorded from its own perspective. Manage
 shares via `GET/POST /persons/{id}/shares`, `DELETE
@@ -279,6 +283,11 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
   "Add Google account" action); each connected account mirrors the full
   contact list both ways. Accounts are identified by the Google account's
   stable subject id and labeled in the UI with the connected email.
+- Untagged Google contacts are matched to an existing local contact only when
+  exactly one unlinked contact has the same first and last names and a matching
+  email address or phone number. Otherwise a separate contact is created.
+- Concurrent edits use record timestamps; without a common field-level
+  baseline, changes to different fields are not always preserved.
 - `custom_fields` sync bidirectionally with Google Contacts as `userDefined`
   entries: the key is used verbatim as the Google label, values are
   stringified on export and type-sniffed (number/boolean/string) back on
@@ -308,6 +317,7 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
 Google callback behavior:
 - Contact photos imported from Google are stored in PostgreSQL and mirrored
   to every connected Google account in the existing mirror-all sync model.
+  Removing a known photo propagates its deletion to linked accounts.
   Read the photo with `GET /api/v1/persons/{id}/photo`; photo management is
   currently performed in Google Contacts and the local app does not upload or
   replace photos yet.
@@ -334,6 +344,12 @@ The backend logs sync activity as structured JSON to stdout
 - `"msg":"google sync failed"` (error level) — includes the underlying error;
   the same message is also shown as "Last error" under the account in the
   sync drawer.
+- A `partial google sync` error means at least one contact or associated
+  field failed while other contacts were processed. Inspect the error and the
+  affected contacts, resolve its cause, then use "Sync now" for a full resync.
+  A successful incremental sync does not clear this error. A full resync
+  cannot necessarily reconstruct a previously missed field and does not
+  retry exhausted jobs; those require targeted recovery.
 - `"msg":"reconciling due sync account"` — logged each time the periodic
   reconciliation loop decides an account's configured frequency has elapsed
   and triggers another sync; if you never see this after the initial connect,

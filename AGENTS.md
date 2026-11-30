@@ -151,12 +151,12 @@ docs/design/            authoritative design documents
   `userDefined` authoritatively from `custom_fields` plus the reserved
   `contacts_local_id` tag on every write (no longer merges with whatever was
   there before).
-- **Sync robustness**: a single record failing to merge/export is logged
-  and skipped, not treated as fatal for the whole pull/export - and the
-  cursor returned reflects whatever progress was actually made, never a
-  stale pre-run value, since replaying already-linked records can
-  duplicate them (`findUnlinkedMatch` won't reuse a match already linked
-  to the current account). `Adapter.Sync` also rejects a second concurrent
+- **Sync robustness**: individual record failures do not stop other records
+  in the pull/export, but are reported as a partial-sync account error.
+  Cursor progress is retained and a successful incremental run cannot clear
+  the error; users must inspect affected records and perform a full resync.
+  A full resync cannot necessarily reconstruct a previously missed field.
+  `Adapter.Sync` also rejects a second concurrent
   call for the same account (in-process `sync.Map` guard) instead of
   letting two overlapping pulls race and duplicate contacts - the periodic
   scheduler and the post-OAuth-connect trigger can otherwise both fire for
@@ -198,15 +198,16 @@ docs/design/            authoritative design documents
   `display_name`/`sync_frequency_minutes`. The full `Update` (still used
   by the HTTP handlers for user-initiated changes) is unchanged.
 - **Sync matching/merge**: a Google contact with no `contacts_local_id` tag
-  matches an existing local contact only on an exact, unambiguous
-  first+last name match (`person.FindByExactName`), otherwise it's created
-  as a new Person — no fuzzy matching. When Google's copy of an
+  matches an existing local contact only when exactly one unlinked candidate
+  has the exact first and last names and a matching email or phone number;
+  otherwise it's created as a new Person — no fuzzy matching. When Google's copy of an
   already-linked contact wins the record-level last-write-wins comparison,
   only fields Google's own payload actually reported are applied
   (`FieldState.IsSet`); a field Google never had data for doesn't overwrite
   a local edit to that same field. Two edits to the *same* field still
   resolve by whichever side's timestamp is newer — there's no per-field
-  timestamp on either side to do a real 3-way merge. `nickname` and
+  timestamp on either side to do a real 3-way merge, so changes to different
+  fields can also be lost. `nickname` and
   `birthdate` were mapped on contact creation but missing from
   `fieldAwareUpdate`, so editing either directly in Google after the
   initial sync never reached the local copy on a later "remote wins"
@@ -252,9 +253,8 @@ docs/design/            authoritative design documents
   that Person) ever re-scanned for newly-accessible shared records.
   `Runner.runJob` now also fans out to `ListSharedWithAccountsForPerson`
   (every sync account owned by anyone the Person is currently shared
-  with), so editing a shared Person pushes the change - and, the first
-  time, creates the link - on the recipient's own connected accounts too,
-  not just the owner's.
+  with), and creating a share queues an update, so the recipient's own
+  connected accounts can receive and link the Person without a later edit.
 - `POST /sync-accounts/{id}/sync` ("Sync now") is a manual full-resync
   override, not an incremental nudge: the handler clears the account's
   `SyncCursor` before calling `Adapter.Sync`, so it re-pulls every remote

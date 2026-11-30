@@ -250,6 +250,16 @@ func (s *fakeGoogleServer) handle(w http.ResponseWriter, r *http.Request) {
 		s.handleCreate(w, r)
 	case strings.HasSuffix(path, ":updateContact"):
 		s.handleUpdate(w, r, strings.TrimSuffix(strings.TrimPrefix(path, "/"), ":updateContact"))
+	case strings.HasSuffix(path, ":deleteContactPhoto"):
+		resourceName := strings.TrimSuffix(strings.TrimPrefix(path, "/"), ":deleteContactPhoto")
+		p, ok := s.contacts[resourceName]
+		if !ok || p.Metadata.Deleted {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		p.Photos = nil
+		s.storeLocked(p, time.Now().UTC())
+		w.WriteHeader(http.StatusOK)
 	case strings.HasSuffix(path, ":deleteContact"):
 		s.handleDelete(w, strings.TrimSuffix(strings.TrimPrefix(path, "/"), ":deleteContact"))
 	case path == "/contactGroups" && r.Method == http.MethodPost:
@@ -385,6 +395,10 @@ func (s *fakeGoogleServer) handleUpdate(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	p.ResourceName = resourceName
+	if !strings.Contains(","+r.URL.Query().Get("updatePersonFields")+",", ",relations,") {
+		p.Relations = existing.Relations
+	}
+	p.Photos = existing.Photos
 	name := s.storeLocked(&p, time.Now().UTC())
 	writeJSON(w, http.StatusOK, s.withMemberships(s.contacts[name]))
 }

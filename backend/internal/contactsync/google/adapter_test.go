@@ -122,7 +122,7 @@ func TestToProviderRecordMapsGooglePhoto(t *testing.T) {
 	record := toProviderRecord(googlePerson{
 		ResourceName: "people/photo",
 		Metadata:     googleMetadata{Sources: []googleSource{{UpdateTime: updatedAt.Format(time.RFC3339Nano)}}},
-		Photos:       []googlePhoto{{URL: "https://photos.example/contact.jpg", Default: true}},
+		Photos:       []googlePhoto{{URL: "https://photos.example/contact.jpg"}},
 	}, nil)
 	field, ok := record.Record.Fields["photo"]
 	if !ok || !field.IsSet {
@@ -141,6 +141,37 @@ func TestToProviderRecordMapsMissingGooglePhoto(t *testing.T) {
 	}
 	if field.Value != nil {
 		t.Fatalf("photo value = %#v, want nil", field.Value)
+	}
+}
+
+func TestToProviderRecordIgnoresDefaultGooglePhoto(t *testing.T) {
+	record := toProviderRecord(googlePerson{Photos: []googlePhoto{{URL: "https://photos.example/default.jpg", Default: true}}}, nil)
+	if field := record.Record.Fields["photo"]; !field.IsSet || field.Value != nil {
+		t.Fatalf("default photo = %+v, want explicit absence", field)
+	}
+}
+
+func TestMatchingContactDetails(t *testing.T) {
+	local := person.Person{
+		Emails:       []contactsync.LabeledValue{{Value: "jane@example.com"}},
+		PhoneNumbers: []contactsync.LabeledValue{{Value: "+1-555-0100"}},
+	}
+	for _, tc := range []struct {
+		name   string
+		remote person.CreateInput
+		want   bool
+	}{
+		{"name alone", person.CreateInput{}, false},
+		{"different email", person.CreateInput{Emails: []contactsync.LabeledValue{{Value: "other@example.com"}}}, false},
+		{"matching email", person.CreateInput{Emails: []contactsync.LabeledValue{{Value: " JANE@example.com "}}}, true},
+		{"matching phone", person.CreateInput{PhoneNumbers: []contactsync.LabeledValue{{Value: "+1-555-0100"}}}, true},
+		{"empty values", person.CreateInput{Emails: []contactsync.LabeledValue{{Value: " "}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := matchingContactDetails(local, tc.remote); got != tc.want {
+				t.Fatalf("matchingContactDetails = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -643,11 +674,11 @@ func TestMergeRemoteRecordSkipsUnknownTombstone(t *testing.T) {
 type noopLinkStore struct{}
 
 func (noopLinkStore) Get(context.Context, uuid.UUID, uuid.UUID) (*contactsync.RecordLink, error) {
-	return nil, errors.New("not found")
+	return nil, contactsync.ErrLinkNotFound
 }
 
 func (noopLinkStore) GetByRemoteID(context.Context, uuid.UUID, string) (*contactsync.RecordLink, error) {
-	return nil, errors.New("not found")
+	return nil, contactsync.ErrLinkNotFound
 }
 
 func (noopLinkStore) Upsert(context.Context, *contactsync.RecordLink) error {
@@ -1009,7 +1040,10 @@ func TestAttachRelationsForExport(t *testing.T) {
 	adapter := &Adapter{people: svc, logger: slog.Default()}
 
 	record := contactsync.Record{Fields: map[string]contactsync.FieldState{}}
-	record = adapter.attachRelationsForExport(context.Background(), uuid.New(), time.Now(), record)
+	record, err := adapter.attachRelationsForExport(context.Background(), uuid.New(), time.Now(), record)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	got := fieldLabeledValues(record.Fields, "relations")
 	if len(got) != 1 || got[0].Label != string(person.RelationChild) || got[0].Value != "Kid Name" {

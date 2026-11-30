@@ -125,11 +125,21 @@ func (r *Repository) ListShares(ctx context.Context, personID uuid.UUID) ([]Shar
 
 // DeleteShare revokes a previously granted share.
 func (r *Repository) DeleteShare(ctx context.Context, personID, shareID uuid.UUID) error {
-	tag, err := r.pool.Exec(ctx, `DELETE FROM person_shares WHERE id = $1 AND person_id = $2`, shareID, personID)
+	var removed int
+	err := r.pool.QueryRow(ctx, `
+		WITH removed_share AS (
+			DELETE FROM person_shares WHERE id = $1 AND person_id = $2
+			RETURNING shared_with_user_id
+		), removed_links AS (
+			DELETE FROM sync_record_links l
+			USING sync_accounts a, removed_share s
+			WHERE l.person_id = $2 AND l.sync_account_id = a.id AND a.owner_id = s.shared_with_user_id
+		)
+		SELECT count(*) FROM removed_share`, shareID, personID).Scan(&removed)
 	if err != nil {
 		return fmt.Errorf("deleting share: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
+	if removed == 0 {
 		return ErrNotFound
 	}
 	return nil

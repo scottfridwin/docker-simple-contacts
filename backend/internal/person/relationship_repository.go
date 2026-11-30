@@ -253,7 +253,7 @@ func (r *Repository) ReplaceRelationships(ctx context.Context, personID uuid.UUI
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `DELETE FROM person_relationships WHERE person_id = $1`, personID); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM person_relationships WHERE person_id = $1 AND ($2::uuid IS NULL OR owner_id = $2)`, personID, ownerArg); err != nil {
 		return fmt.Errorf("clearing existing relationships: %w", err)
 	}
 	for _, in := range desired {

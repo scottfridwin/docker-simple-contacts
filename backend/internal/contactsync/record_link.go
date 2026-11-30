@@ -73,7 +73,11 @@ func (r *RecordLinkRepository) Upsert(ctx context.Context, link *RecordLink) err
 		INSERT INTO sync_record_links (sync_account_id, person_id, remote_id, remote_updated_at)
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (sync_account_id, person_id)
-		DO UPDATE SET remote_id = EXCLUDED.remote_id, remote_updated_at = EXCLUDED.remote_updated_at, updated_at = now()
+		DO UPDATE SET remote_id = EXCLUDED.remote_id,
+			remote_updated_at = CASE WHEN sync_record_links.remote_id = EXCLUDED.remote_id
+				THEN COALESCE(EXCLUDED.remote_updated_at, sync_record_links.remote_updated_at)
+				ELSE EXCLUDED.remote_updated_at END,
+			updated_at = now()
 		RETURNING id, created_at, updated_at`
 	return r.pool.QueryRow(ctx, q, link.SyncAccountID, link.PersonID, link.RemoteID, link.RemoteUpdatedAt).
 		Scan(&link.ID, &link.CreatedAt, &link.UpdatedAt)

@@ -434,7 +434,7 @@ func (r *Repository) GetPhoto(ctx context.Context, personID uuid.UUID) ([]byte, 
 		return nil, "", "", nil, err
 	}
 	if len(data) == 0 {
-		return nil, "", "", nil, nil
+		return nil, "", "", updatedAt, nil
 	}
 	mime := ""
 	if mimeType != nil {
@@ -483,7 +483,7 @@ func (r *Repository) UpsertPhoto(ctx context.Context, personID uuid.UUID, data [
 
 // DeletePhoto removes the canonical photo for a Person.
 func (r *Repository) DeletePhoto(ctx context.Context, personID uuid.UUID) error {
-	q := `UPDATE persons SET photo_data = NULL, photo_mime_type = NULL, photo_sha256 = NULL, photo_updated_at = NULL,
+	q := `UPDATE persons SET photo_data = NULL, photo_mime_type = NULL, photo_sha256 = NULL, photo_updated_at = now(),
 	       updated_at = now()
 	       WHERE id = $1 AND deleted_at IS NULL AND photo_data IS NOT NULL`
 	args := []any{personID}

@@ -266,11 +266,14 @@ func TestPullRemoteDoesNotDuplicateOnRetryAfterAPartialFailure(t *testing.T) {
 	badName := sc.server.seed(googlePerson{Names: []googleName{{GivenName: "Bad", FamilyName: "Record"}}})
 	sc.server.failNextUpdate(badName, 20)
 
-	if err := sc.sync(contactsync.Job{}); err != nil {
-		t.Fatalf("first sync: %v", err)
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("expected the partial failure to be reported")
 	}
 	if sc.account.SyncCursor == "" {
 		t.Fatal("expected the sync cursor to advance despite the other record's persistent failure")
+	}
+	if sc.account.Status != "error" || sc.account.LastError == nil {
+		t.Fatalf("partial failure was not visible on the account: %+v", sc.account)
 	}
 
 	people, _, err := sc.people.List(sc.ctx, person.ListParams{Page: 1, PageSize: 100, SortField: "created_at"})
@@ -286,11 +289,12 @@ func TestPullRemoteDoesNotDuplicateOnRetryAfterAPartialFailure(t *testing.T) {
 		t.Cleanup(func() { _, _ = sc.pool.Exec(context.Background(), "DELETE FROM persons WHERE id = $1", bad.ID) })
 	}
 
-	// A second sync attempt (still failing the same record) must not
-	// re-create Jason Cummings.
+	// A manual full resync (still failing the same record) must not
+	// recreate either previously imported person.
 	sc.server.failNextUpdate(badName, 20)
-	if err := sc.sync(contactsync.Job{}); err != nil {
-		t.Fatalf("second sync: %v", err)
+	sc.account.SyncCursor = ""
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("expected the retry failure to be reported")
 	}
 	people, _, err = sc.people.List(sc.ctx, person.ListParams{Page: 1, PageSize: 100, SortField: "created_at"})
 	if err != nil {
@@ -304,6 +308,29 @@ func TestPullRemoteDoesNotDuplicateOnRetryAfterAPartialFailure(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("expected exactly 1 Jason Cummings after a second sync, got %d: %+v", count, people)
+	}
+	badCount := 0
+	for _, p := range people {
+		if p.FirstName == "Bad" && p.LastName == "Record" {
+			badCount++
+		}
+	}
+	if badCount != 1 {
+		t.Fatalf("expected exactly 1 failed contact after resync, got %d", badCount)
+	}
+	sc.server.failNextUpdate(badName, 0)
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("incremental sync: %v", err)
+	}
+	if sc.account.Status != "error" || sc.account.LastError == nil {
+		t.Fatalf("incremental sync concealed the previous partial failure: %+v", sc.account)
+	}
+	sc.account.SyncCursor = ""
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("full recovery sync: %v", err)
+	}
+	if sc.account.Status != "connected" || sc.account.LastError != nil {
+		t.Fatalf("successful full sync did not clear the partial failure: %+v", sc.account)
 	}
 }
 
@@ -689,6 +716,117 @@ func (s *failingLeaveShareService) LeaveShare(context.Context, uuid.UUID) error 
 	return s.err
 }
 
+func sharedRecipientScenario(t *testing.T) (*scenario, *person.Person, *person.Share, context.Context, *contactsync.Account, *fakeGoogleServer, *Adapter, string) {
+	t.Helper()
+	sc := newScenario(t)
+	local := sc.createLocal("Shared", "Contact")
+	recipientID := createTestUser(t, sc.pool)
+	recipientCtx := authn.WithUserID(context.Background(), recipientID)
+	var email string
+	if err := sc.pool.QueryRow(sc.ctx, "SELECT email FROM users WHERE id = $1", recipientID).Scan(&email); err != nil {
+		t.Fatal(err)
+	}
+	share, verrs, err := sc.people.CreateShare(sc.ctx, local.ID, email)
+	if err != nil || verrs.HasErrors() {
+		t.Fatalf("share: %v %v", verrs, err)
+	}
+	token := "recipient-token"
+	account, err := sc.accounts.Create(recipientCtx, &contactsync.Account{
+		Provider: "google", ProviderAccountID: uuid.NewString(), AccessToken: &token, Status: "connected",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = sc.pool.Exec(context.Background(), "DELETE FROM sync_accounts WHERE id = $1", account.ID)
+	})
+	server := newFakeGoogleServer()
+	t.Cleanup(server.Close)
+	adapter := &Adapter{cfg: Config{PeopleBaseURL: server.URL}, http: http.DefaultClient, accounts: sc.accounts, people: sc.people, links: sc.links, logger: slog.Default()}
+	if err := adapter.Sync(recipientCtx, *account, contactsync.Job{}); err != nil {
+		t.Fatalf("recipient initial sync: %v", err)
+	}
+	account, err = sc.accounts.GetByID(recipientCtx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := sc.links.Get(recipientCtx, account.ID, local.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sc, local, share, recipientCtx, account, server, adapter, link.RemoteID
+}
+
+func TestScenario_OwnerRevocationRemovesRecipientLinks(t *testing.T) {
+	sc, local, share, recipientCtx, account, server, adapter, remoteID := sharedRecipientScenario(t)
+	if err := sc.people.DeleteShare(sc.ctx, local.ID, share.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sc.links.Get(recipientCtx, account.ID, local.ID); !errors.Is(err, contactsync.ErrLinkNotFound) {
+		t.Fatalf("revoked recipient link remains: %v", err)
+	}
+	if err := sc.people.Delete(sc.ctx, local.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.Sync(recipientCtx, *account, contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindDeleted, Snapshot: local.Snapshot(local.OwnerID)}); err != nil {
+		t.Fatalf("delayed deletion: %v", err)
+	}
+	remote, ok := server.get(remoteID)
+	if !ok || remote.Metadata.Deleted {
+		t.Fatalf("revoked recipient Google contact was deleted: %+v", remote)
+	}
+}
+
+func TestScenario_QueuedEditAfterRecipientGoogleDeletionLeavesShare(t *testing.T) {
+	sc, local, _, recipientCtx, account, server, adapter, remoteID := sharedRecipientScenario(t)
+	server.delete(remoteID, time.Now())
+	name := "Updated"
+	current, verrs, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{FirstName: &name, FirstNameSet: true})
+	if err != nil || verrs.HasErrors() {
+		t.Fatalf("owner update: %v %v", verrs, err)
+	}
+	job := contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: current.Snapshot(current.OwnerID)}
+	if err := adapter.Sync(recipientCtx, *account, job); err != nil {
+		t.Fatalf("sync queued edit: %v", err)
+	}
+	if _, err := sc.people.Get(recipientCtx, local.ID); !errors.Is(err, person.ErrNotFound) {
+		t.Fatalf("recipient still has share: %v", err)
+	}
+	owner, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || owner.FirstName != name {
+		t.Fatalf("owner contact changed: %+v %v", owner, err)
+	}
+}
+
+func TestScenario_SharedGoogleRelationsDoNotChangeOwnerRelations(t *testing.T) {
+	sc, local, _, recipientCtx, account, server, adapter, remoteID := sharedRecipientScenario(t)
+	name := "Owner relation"
+	if _, verrs, err := sc.people.CreateRelationship(sc.ctx, local.ID, person.RelationshipInput{Type: person.RelationSpouse, RelatedPersonName: &name}); err != nil || verrs.HasErrors() {
+		t.Fatalf("owner relation: %v %v", verrs, err)
+	}
+	server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
+		p.Relations = []googleRelation{{Type: "sibling", Person: "Recipient relation"}}
+	})
+	if err := adapter.Sync(recipientCtx, *account, contactsync.Job{}); err != nil {
+		t.Fatalf("pull recipient edit: %v", err)
+	}
+	relations, err := sc.people.ListRelationships(sc.ctx, local.ID)
+	if err != nil || len(relations) != 1 || relations[0].RelatedPersonName != name {
+		t.Fatalf("owner relationships changed: %+v %v", relations, err)
+	}
+	account, err = sc.accounts.GetByID(recipientCtx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.Sync(recipientCtx, *account, contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: local.Snapshot(local.OwnerID)}); err != nil {
+		t.Fatalf("push shared contact: %v", err)
+	}
+	remote, _ := server.get(remoteID)
+	if len(remote.Relations) != 1 || remote.Relations[0].Person != "Recipient relation" {
+		t.Fatalf("recipient relationships changed: %+v", remote.Relations)
+	}
+}
+
 func TestScenario_DeleteSharedContactInGoogleLeavesShare(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -984,9 +1122,11 @@ func TestScenario_UpdateDoesNotRecreateDeletedGoogleContact(t *testing.T) {
 	local, remoteID := sc.linked("Mary", "Jackson")
 	sc.server.delete(remoteID, time.Now())
 	err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: local.Snapshot(nil)})
-	var apiErr *apiError
-	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
-		t.Fatalf("expected deleted Google contact error, got %v", err)
+	if err != nil {
+		t.Fatalf("expected newer Google deletion to be pulled first: %v", err)
+	}
+	if _, err := sc.people.Get(sc.ctx, local.ID); !errors.Is(err, person.ErrNotFound) {
+		t.Fatalf("newer Google deletion was not applied locally: %v", err)
 	}
 	if remotes := sc.server.all(); len(remotes) != 0 {
 		t.Fatalf("ordinary update recreated a deleted Google contact: %+v", remotes)
@@ -1046,16 +1186,23 @@ func TestRestoreRejectsMultipleTaggedReplacements(t *testing.T) {
 	}
 }
 
-// --- Scenario 7: new contact added in both locations (matched by exact name) ---
+// --- Scenario 7: new contact added in both locations ---
 
 // TestScenario_NewInBothLocationsMatchesByExactName guards the fix: a
-// contact that already exists on both sides (added independently, before
-// either was ever linked) is matched by an exact first+last name match
-// instead of creating a duplicate.
+// contact that already exists on both sides is matched only when its name
+// and a corroborating email agree.
 func TestScenario_NewInBothLocationsMatchesByExactName(t *testing.T) {
 	sc := newScenario(t)
 	local := sc.createLocal("Jane", "Doe")
-	resourceName := sc.server.seed(googlePerson{Names: []googleName{{GivenName: "Jane", FamilyName: "Doe"}}})
+	emails := []contactsync.LabeledValue{{Label: "home", Value: "jane@example.com"}}
+	local, verrs, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Emails: &emails, EmailsSet: true})
+	if err != nil || verrs.HasErrors() {
+		t.Fatalf("update email: %v %v", verrs, err)
+	}
+	resourceName := sc.server.seed(googlePerson{
+		Names:          []googleName{{GivenName: "Jane", FamilyName: "Doe"}},
+		EmailAddresses: []googleEmailAddress{{Type: "home", Value: "jane@example.com"}},
+	})
 
 	// One full sync pass: pulls the seeded Google contact, matches it to the
 	// pre-existing local Person by exact name instead of creating a second
@@ -1096,6 +1243,118 @@ func TestScenario_NewInBothLocationsMatchesByExactName(t *testing.T) {
 	link, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID)
 	if err != nil || link.RemoteID != resourceName {
 		t.Errorf("expected the pre-existing Person to be linked to the seeded contact %s, got %+v err=%v", resourceName, link, err)
+	}
+}
+
+func TestScenario_SameNameWithoutMatchingDetailsIsNotMerged(t *testing.T) {
+	sc := newScenario(t)
+	local := sc.createLocal("Jane", "Doe")
+	remoteID := sc.server.seed(googlePerson{Names: []googleName{{GivenName: "Jane", FamilyName: "Doe"}}})
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	link, err := sc.links.GetByRemoteID(sc.ctx, sc.account.ID, remoteID)
+	if err != nil || link.PersonID == local.ID {
+		t.Fatalf("name-only Google contact incorrectly linked to existing person: %+v, %v", link, err)
+	}
+	t.Cleanup(func() { _, _ = sc.pool.Exec(context.Background(), "DELETE FROM persons WHERE id = $1", link.PersonID) })
+}
+
+func TestScenario_RetriedUpdateUsesCurrentPerson(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Grace", "Hopper")
+	first := "Old"
+	old, verrs, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Nickname: &first, NicknameSet: true})
+	if err != nil || verrs.HasErrors() {
+		t.Fatalf("first edit: %v %v", verrs, err)
+	}
+	second := "New"
+	_, verrs, err = sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Nickname: &second, NicknameSet: true})
+	if err != nil || verrs.HasErrors() {
+		t.Fatalf("second edit: %v %v", verrs, err)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: old.Snapshot(old.OwnerID)}); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	remote, _ := sc.server.get(remoteID)
+	if len(remote.Nicknames) != 1 || remote.Nicknames[0].Value != second {
+		t.Fatalf("retry exported stale nickname: %+v", remote.Nicknames)
+	}
+}
+
+func TestScenario_QueuedEditRespectsNewerGoogleEdit(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Grace", "Hopper")
+	localName := "Local"
+	current, verrs, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Nickname: &localName, NicknameSet: true})
+	if err != nil || verrs.HasErrors() {
+		t.Fatalf("local edit: %v %v", verrs, err)
+	}
+	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
+		p.Nicknames = []googleNickname{{Value: "Google"}}
+	})
+	job := contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: current.Snapshot(current.OwnerID)}
+	if err := sc.sync(job); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	local, err = sc.people.Get(sc.ctx, local.ID)
+	if err != nil || local.Nickname == nil || *local.Nickname != "Google" {
+		t.Fatalf("newer Google edit not preserved locally: %+v %v", local, err)
+	}
+	remote, _ := sc.server.get(remoteID)
+	if len(remote.Nicknames) != 1 || remote.Nicknames[0].Value != "Google" {
+		t.Fatalf("newer Google edit overwritten: %+v", remote.Nicknames)
+	}
+}
+
+func TestScenario_DeletedPhotoIsPropagated(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Mary", "Jackson")
+	if err := sc.people.UpsertPhoto(sc.ctx, local.ID, []byte("photo"), "image/png", strings.Repeat("a", 64), time.Now()); err != nil {
+		t.Fatalf("store photo: %v", err)
+	}
+	sc.server.mutate(remoteID, time.Now(), func(p *googlePerson) {
+		p.Photos = []googlePhoto{{URL: "https://photos.example/contact.png"}}
+	})
+	if err := sc.people.DeletePhoto(sc.ctx, local.ID); err != nil {
+		t.Fatalf("delete local photo: %v", err)
+	}
+	current, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: current.Snapshot(current.OwnerID)}); err != nil {
+		t.Fatalf("sync deleted photo: %v", err)
+	}
+	remote, _ := sc.server.get(remoteID)
+	if len(remote.Photos) != 0 {
+		t.Fatalf("Google photo not deleted: %+v", remote.Photos)
+	}
+}
+
+func TestScenario_FailedPhotoUploadRetainsLocalPhotoOnRetry(t *testing.T) {
+	sc := newScenario(t)
+	local := sc.createLocal("Katherine", "Johnson")
+	if err := sc.people.UpsertPhoto(sc.ctx, local.ID, []byte("photo"), "image/png", strings.Repeat("a", 64), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	current, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindCreated, Snapshot: current.Snapshot(current.OwnerID)}
+	for attempt := 0; attempt < 2; attempt++ {
+		syncErr := sc.sync(job)
+		data, _, _, _, err := sc.people.GetPhoto(sc.ctx, local.ID)
+		if err != nil || string(data) != "photo" {
+			t.Fatalf("local photo lost after attempt %d: %q, %v (sync error: %v)", attempt, data, err, syncErr)
+		}
+		if syncErr == nil {
+			t.Fatalf("expected photo upload failure on attempt %d", attempt)
+		}
+		if len(sc.server.all()) != 1 {
+			t.Fatalf("photo failure created duplicate Google contacts: %+v", sc.server.all())
+		}
 	}
 }
 
