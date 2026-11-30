@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/scottfridlund/contacts/backend/internal/authn"
@@ -30,7 +31,15 @@ func (e *ConflictError) Error() string {
 
 // Repository provides persistence for Person records backed by PostgreSQL.
 type Repository struct {
-	pool *pgxpool.Pool
+	pool repositoryPool
+}
+
+type repositoryPool interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	Begin(context.Context) (pgx.Tx, error)
+	Ping(context.Context) error
 }
 
 // NewRepository constructs a Repository.
@@ -450,7 +459,7 @@ func (r *Repository) GetPhoto(ctx context.Context, personID uuid.UUID) ([]byte, 
 // UpsertPhoto stores or replaces the canonical photo for a Person.
 func (r *Repository) UpsertPhoto(ctx context.Context, personID uuid.UUID, data []byte, mimeType, sha256 string, updatedAt time.Time) error {
 	q := `UPDATE persons SET photo_data = $2, photo_mime_type = $3, photo_sha256 = $4, photo_updated_at = $5,
-	       updated_at = GREATEST(updated_at, $5)
+	       updated_at = GREATEST(updated_at, $5), photo_revision = photo_revision + 1
 	       WHERE id = $1 AND deleted_at IS NULL
 	         AND (photo_data IS DISTINCT FROM $2 OR photo_sha256 IS DISTINCT FROM $4 OR photo_mime_type IS DISTINCT FROM $3)`
 	args := []any{personID, data, mimeType, sha256, updatedAt}
@@ -481,10 +490,61 @@ func (r *Repository) UpsertPhoto(ctx context.Context, personID uuid.UUID, data [
 	return nil
 }
 
+// GetPhotoRevision reads the photo state and its revision together.
+func (r *Repository) GetPhotoRevision(ctx context.Context, personID uuid.UUID) (bool, string, int64, error) {
+	q := `SELECT COALESCE(octet_length(photo_data), 0) > 0, COALESCE(photo_sha256, ''), photo_revision
+	      FROM persons WHERE id = $1 AND deleted_at IS NULL`
+	args := []any{personID}
+	if ownerID, ok := authn.UserID(ctx); ok {
+		q += ` AND (owner_id = $2 OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $2))`
+		args = append(args, ownerID)
+	}
+	var exists bool
+	var hash string
+	var revision int64
+	if err := r.pool.QueryRow(ctx, q, args...).Scan(&exists, &hash, &revision); errors.Is(err, pgx.ErrNoRows) {
+		return false, "", 0, ErrNotFound
+	} else if err != nil {
+		return false, "", 0, err
+	}
+	return exists, hash, revision, nil
+}
+
+// ReplacePhotoIfRevision applies a photo change only to the observed revision.
+func (r *Repository) ReplacePhotoIfRevision(ctx context.Context, personID uuid.UUID, revision int64, data []byte, mimeType, sha256 string, updatedAt time.Time) error {
+	var newMIME, newSHA, photoAt any
+	if len(data) > 0 {
+		newMIME, newSHA, photoAt = mimeType, sha256, updatedAt
+	} else {
+		data = nil
+	}
+	q := `UPDATE persons SET photo_data = $3, photo_mime_type = $4, photo_sha256 = $5, photo_updated_at = $6,
+	      updated_at = CASE WHEN $3::bytea IS NULL THEN now() ELSE GREATEST(updated_at, $6::timestamptz) END,
+	      photo_revision = photo_revision + 1
+	      WHERE id = $1 AND deleted_at IS NULL AND photo_revision = $2`
+	args := []any{personID, revision, data, newMIME, newSHA, photoAt}
+	if ownerID, ok := authn.UserID(ctx); ok {
+		q += ` AND (owner_id = $7 OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $7))`
+		args = append(args, ownerID)
+	}
+	tag, err := r.pool.Exec(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("conditionally replacing photo: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		current, err := r.GetAccessible(ctx, personID)
+		if err != nil {
+			return err
+		}
+		return &ConflictError{Current: current}
+	}
+	return nil
+}
+
 // DeletePhoto removes the canonical photo for a Person.
 func (r *Repository) DeletePhoto(ctx context.Context, personID uuid.UUID) error {
 	q := `UPDATE persons SET photo_data = NULL, photo_mime_type = NULL, photo_sha256 = NULL, photo_updated_at = NULL,
-	       updated_at = now()
+	       updated_at = now(), photo_revision = photo_revision + 1
 	       WHERE id = $1 AND deleted_at IS NULL AND photo_data IS NOT NULL`
 	args := []any{personID}
 	if ownerID, ok := authn.UserID(ctx); ok {

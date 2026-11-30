@@ -1280,6 +1280,58 @@ func TestServicePersonPhotoMethods(t *testing.T) {
 	}
 }
 
+type conditionalPhotoStoreStub struct {
+	*memStore
+	replaceErr error
+}
+
+func (s *conditionalPhotoStoreStub) GetPhotoRevision(context.Context, uuid.UUID) (bool, string, int64, error) {
+	return true, "hash", 4, nil
+}
+
+func (s *conditionalPhotoStoreStub) ReplacePhotoIfRevision(context.Context, uuid.UUID, int64, []byte, string, string, time.Time) error {
+	return s.replaceErr
+}
+
+func TestServiceConditionalPhotoReplacement(t *testing.T) {
+	ctx := context.Background()
+	store := &conditionalPhotoStoreStub{memStore: newMemStore()}
+	notifier := &memNotifier{}
+	svc := NewService(store, notifier)
+	p, _, err := svc.Create(ctx, CreateInput{FirstName: "Ada", LastName: "Lovelace"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notifier.events = nil
+	has, hash, revision, err := svc.GetPhotoRevision(ctx, p.ID)
+	if err != nil || !has || hash != "hash" || revision != 4 {
+		t.Fatalf("photo state = %v %q %d, err=%v", has, hash, revision, err)
+	}
+	if err := svc.ReplacePhotoIfRevision(ctx, p.ID, revision, []byte("photo"), "image/png", "hash", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if len(notifier.events) != 1 || notifier.events[0].Kind != contactsync.ChangeKindUpdated {
+		t.Fatalf("expected updated notification, got %#v", notifier.events)
+	}
+	notifier.events = nil
+	store.replaceErr = &ConflictError{}
+	if err := svc.ReplacePhotoIfRevision(ctx, p.ID, revision, nil, "", "", time.Time{}); !errors.Is(err, store.replaceErr) || len(notifier.events) != 0 {
+		t.Fatalf("conflict error=%v notifications=%v", err, notifier.events)
+	}
+	store.replaceErr = nil
+	if err := svc.ReplacePhotoIfRevision(ctx, uuid.New(), revision, nil, "", "", time.Time{}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing person error = %v", err)
+	}
+
+	unsupported := NewService(newMemStore())
+	if _, _, _, err := unsupported.GetPhotoRevision(ctx, p.ID); err == nil {
+		t.Fatal("revision read unexpectedly supported")
+	}
+	if err := unsupported.ReplacePhotoIfRevision(ctx, p.ID, revision, nil, "", "", time.Time{}); err == nil {
+		t.Fatal("conditional replacement unexpectedly supported")
+	}
+}
+
 func TestApplyUpdateCoversOptionalAndEmptyFields(t *testing.T) {
 	nickname := "Ada"
 	pronouns := "she/her"

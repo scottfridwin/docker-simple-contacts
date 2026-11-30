@@ -50,6 +50,11 @@ type photoStore interface {
 	DeletePhoto(context.Context, uuid.UUID) error
 }
 
+type conditionalPhotoStore interface {
+	GetPhotoRevision(context.Context, uuid.UUID) (bool, string, int64, error)
+	ReplacePhotoIfRevision(context.Context, uuid.UUID, int64, []byte, string, string, time.Time) error
+}
+
 // Service holds the Person business logic.
 type Service struct {
 	repo     store
@@ -319,6 +324,32 @@ func (s *Service) GetPhoto(ctx context.Context, personID uuid.UUID) ([]byte, str
 		return nil, "", "", nil, nil
 	}
 	return store.GetPhoto(ctx, personID)
+}
+
+// GetPhotoRevision reads the version used to protect provider photo imports.
+func (s *Service) GetPhotoRevision(ctx context.Context, personID uuid.UUID) (bool, string, int64, error) {
+	store, ok := s.repo.(conditionalPhotoStore)
+	if !ok {
+		return false, "", 0, errors.New("conditional photo updates are not supported")
+	}
+	return store.GetPhotoRevision(ctx, personID)
+}
+
+// ReplacePhotoIfRevision applies an imported photo if no local photo edit intervened.
+func (s *Service) ReplacePhotoIfRevision(ctx context.Context, personID uuid.UUID, revision int64, data []byte, mimeType, sha256 string, updatedAt time.Time) error {
+	store, ok := s.repo.(conditionalPhotoStore)
+	if !ok {
+		return errors.New("conditional photo updates are not supported")
+	}
+	if err := store.ReplacePhotoIfRevision(ctx, personID, revision, data, mimeType, sha256, updatedAt); err != nil {
+		return err
+	}
+	current, err := s.repo.GetAccessible(ctx, personID)
+	if err != nil {
+		return err
+	}
+	s.notify(ctx, contactsync.ChangeKindUpdated, current)
+	return nil
 }
 
 // UpsertPhoto stores an image imported from a sync provider.
