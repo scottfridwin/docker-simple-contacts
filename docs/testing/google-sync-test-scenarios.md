@@ -111,13 +111,17 @@ a brand-new contact (not previously synced).
 **Expected:** On the next pull (piggybacked on any local job, or on the
 account's next due interval), `mergeRemoteRecord` sees no `contacts_local_id`
 → creates a new local `Person` (`remoteToLocal` returns `localID == nil`)
-→ immediately pushes it back to Google tagged with the new local UUID
-(`contacts_local_id`) → records the mapping in `sync_record_links`.
+→ adds the new local UUID (`contacts_local_id`) to Google's user-defined
+fields without rewriting other contact fields → records the mapping in
+`sync_record_links`. Relationship resolution is deferred until the pull has
+imported all contacts.
 
 **Verify:** New Person appears in the app with all mapped fields (name,
 phones, emails, addresses, org, notes, nickname, birthdate, relations).
 `sync_record_links` has a row for (account, new person). The Google contact
 now carries a `contacts_local_id` userDefined value it didn't have before.
+Its existing Google relationships and other contact fields remain unchanged
+while the tag is added.
 
 **Edge case to also try:** A Google contact with only a last name, or only a
 first name - `remoteToLocal` defaults missing first/last name to the literal
