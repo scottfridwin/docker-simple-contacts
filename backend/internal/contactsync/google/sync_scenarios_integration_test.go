@@ -90,6 +90,86 @@ type scenario struct {
 	account  contactsync.Account
 }
 
+func TestScenario_CrossOwnerRelationshipSync(t *testing.T) {
+	a, b := newScenario(t), newScenario(t)
+	personA, remoteA := a.linked("Alex", "Owner")
+	personB, remoteB := b.linked("Blair", "Owner")
+	ownerA, _ := authn.UserID(a.ctx)
+	ownerB, _ := authn.UserID(b.ctx)
+	var emailA, emailB string
+	if err := a.pool.QueryRow(context.Background(), `SELECT (SELECT email FROM users WHERE id=$1), (SELECT email FROM users WHERE id=$2)`, ownerA, ownerB).Scan(&emailA, &emailB); err != nil {
+		t.Fatal(err)
+	}
+	share, errs, err := a.people.CreateShare(a.ctx, personA.ID, emailB)
+	if err != nil || errs.HasErrors() {
+		t.Fatalf("share A: %v %v", errs, err)
+	}
+	if _, errs, err := b.people.CreateShare(b.ctx, personB.ID, emailA); err != nil || errs.HasErrors() {
+		t.Fatalf("share B: %v %v", errs, err)
+	}
+	relationship, errs, err := a.people.CreateRelationship(a.ctx, personA.ID, person.RelationshipInput{Type: person.RelationSpouse, RelatedPersonID: &personB.ID})
+	if err != nil || errs.HasErrors() {
+		t.Fatalf("create relationship: %v %v", errs, err)
+	}
+	for _, tc := range []struct {
+		sc       *scenario
+		id       uuid.UUID
+		remoteID string
+		want     string
+	}{{a, personA.ID, remoteA, "Blair Owner"}, {b, personB.ID, remoteB, "Alex Owner"}} {
+		if err := tc.sc.sync(contactsync.Job{PersonID: tc.id, Kind: contactsync.ChangeKindUpdated}); err != nil {
+			t.Fatal(err)
+		}
+		remote, ok := tc.sc.server.get(tc.remoteID)
+		if !ok || len(remote.Relations) != 1 || remote.Relations[0].Person != tc.want {
+			t.Fatalf("remote relationships = %+v, want %s", remote.Relations, tc.want)
+		}
+		views, err := tc.sc.people.ListRelationships(tc.sc.ctx, tc.id)
+		if err != nil || len(views) != 1 || views[0].RelatedPersonID == nil {
+			t.Fatalf("local relationship after Google pull: %+v, %v", views, err)
+		}
+	}
+	if err := a.people.DeleteShare(a.ctx, personA.ID, share.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		sc       *scenario
+		id       uuid.UUID
+		remoteID string
+	}{{a, personA.ID, remoteA}, {b, personB.ID, remoteB}} {
+		if err := tc.sc.sync(contactsync.Job{PersonID: tc.id, Kind: contactsync.ChangeKindUpdated}); err != nil {
+			t.Fatal(err)
+		}
+		remote, ok := tc.sc.server.get(tc.remoteID)
+		if !ok || len(remote.Relations) != 0 {
+			t.Fatalf("remote relationships after revoke = %+v", remote.Relations)
+		}
+		views, err := tc.sc.people.ListRelationships(tc.sc.ctx, tc.id)
+		if err != nil || len(views) != 0 {
+			t.Fatalf("local relationships after revoke: %+v, %v", views, err)
+		}
+	}
+	if _, errs, err := a.people.CreateShare(a.ctx, personA.ID, emailB); err != nil || errs.HasErrors() {
+		t.Fatalf("re-share A: %v %v", errs, err)
+	}
+	if err := b.people.DeleteRelationship(b.ctx, personB.ID, relationship.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		sc       *scenario
+		id       uuid.UUID
+		remoteID string
+	}{{a, personA.ID, remoteA}, {b, personB.ID, remoteB}} {
+		if err := tc.sc.sync(contactsync.Job{PersonID: tc.id, Kind: contactsync.ChangeKindUpdated}); err != nil {
+			t.Fatal(err)
+		}
+		remote, _ := tc.sc.server.get(tc.remoteID)
+		if len(remote.Relations) != 0 {
+			t.Fatalf("remote relationships after delete = %+v", remote.Relations)
+		}
+	}
+}
+
 func TestScenario_ConcurrentPhotoChangesDuringDownload(t *testing.T) {
 	for _, action := range []string{"replace", "delete", "add-and-delete"} {
 		t.Run(action, func(t *testing.T) {

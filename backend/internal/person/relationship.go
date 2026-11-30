@@ -65,6 +65,7 @@ type RelationshipView struct {
 	RelatedPersonID      *uuid.UUID
 	RelatedPersonName    string
 	RelatedPersonDeleted bool
+	CrossOwner           bool
 	CreatedAt            time.Time
 }
 

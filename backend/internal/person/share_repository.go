@@ -77,6 +77,11 @@ func (r *Repository) CreateShare(ctx context.Context, personID uuid.UUID, email 
 	}
 
 	ownerID, owned := authn.UserID(ctx)
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("beginning share creation: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	const q = `
 		INSERT INTO person_shares (person_id, shared_with_user_id)
 		SELECT p.id, $2 FROM persons p
@@ -85,7 +90,7 @@ func (r *Repository) CreateShare(ctx context.Context, personID uuid.UUID, email 
 		RETURNING id, created_at`
 	var id uuid.UUID
 	var createdAt time.Time
-	if err := r.pool.QueryRow(ctx, q, personID, recipientID, ownerID, owned).Scan(&id, &createdAt); err != nil {
+	if err := tx.QueryRow(ctx, q, personID, recipientID, ownerID, owned).Scan(&id, &createdAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -94,6 +99,12 @@ func (r *Repository) CreateShare(ctx context.Context, personID uuid.UUID, email 
 			return nil, ErrShareExists
 		}
 		return nil, fmt.Errorf("creating share: %w", err)
+	}
+	if err := enqueueShareRelationshipChanges(ctx, tx, personID, recipientID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("committing share creation: %w", err)
 	}
 	return &Share{
 		ID: id, PersonID: personID, SharedWithUserID: recipientID,
@@ -131,8 +142,13 @@ func (r *Repository) ListShares(ctx context.Context, personID uuid.UUID) ([]Shar
 
 // DeleteShare revokes a previously granted share.
 func (r *Repository) DeleteShare(ctx context.Context, personID, shareID uuid.UUID) error {
-	var removed int
-	err := r.pool.QueryRow(ctx, `
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning share deletion: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var recipientID uuid.UUID
+	err = tx.QueryRow(ctx, `
 		WITH removed_share AS (
 			DELETE FROM person_shares WHERE id = $1 AND person_id = $2
 			RETURNING shared_with_user_id
@@ -141,12 +157,18 @@ func (r *Repository) DeleteShare(ctx context.Context, personID, shareID uuid.UUI
 			USING sync_accounts a, removed_share s
 			WHERE l.person_id = $2 AND l.sync_account_id = a.id AND a.owner_id = s.shared_with_user_id
 		)
-		SELECT count(*) FROM removed_share`, shareID, personID).Scan(&removed)
+		SELECT shared_with_user_id FROM removed_share`, shareID, personID).Scan(&recipientID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("deleting share: %w", err)
 	}
-	if removed == 0 {
-		return ErrNotFound
+	if err := enqueueShareRelationshipChanges(ctx, tx, personID, recipientID); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing share deletion: %w", err)
 	}
 	return nil
 }
@@ -160,7 +182,12 @@ func (r *Repository) DeleteShareByRecipient(ctx context.Context, personID uuid.U
 	if !ok {
 		return ErrNotFound
 	}
-	tag, err := r.pool.Exec(ctx, `
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning share departure: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `
 		WITH removed_links AS (
 			DELETE FROM sync_record_links l
 			USING sync_accounts a
@@ -174,5 +201,47 @@ func (r *Repository) DeleteShareByRecipient(ctx context.Context, personID uuid.U
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
+	if err := enqueueShareRelationshipChanges(ctx, tx, personID, recipientID); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing share departure: %w", err)
+	}
 	return nil
+}
+
+func enqueueShareRelationshipChanges(ctx context.Context, tx pgx.Tx, personID, recipientID uuid.UUID) error {
+	rows, err := tx.Query(ctx, `
+		SELECT r.person_id, r.related_person_id
+		FROM person_relationships r
+		JOIN persons source ON source.id = r.person_id
+		JOIN persons target ON target.id = r.related_person_id
+		WHERE source.owner_id IS DISTINCT FROM target.owner_id
+		  AND ((source.id = $1 AND target.owner_id = $2) OR (target.id = $1 AND source.owner_id = $2))`, personID, recipientID)
+	if err != nil {
+		return fmt.Errorf("listing relationships affected by share: %w", err)
+	}
+	ids := make(map[uuid.UUID]struct{})
+	for rows.Next() {
+		var sourceID, targetID uuid.UUID
+		if err := rows.Scan(&sourceID, &targetID); err != nil {
+			rows.Close()
+			return fmt.Errorf("reading relationship affected by share: %w", err)
+		}
+		ids[sourceID] = struct{}{}
+		ids[targetID] = struct{}{}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return fmt.Errorf("reading relationships affected by share: %w", err)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	personIDs := make([]uuid.UUID, 0, len(ids))
+	for id := range ids {
+		personIDs = append(personIDs, id)
+	}
+	return enqueueRelationshipChanges(ctx, tx, personIDs)
 }

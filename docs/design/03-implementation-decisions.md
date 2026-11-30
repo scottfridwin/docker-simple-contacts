@@ -461,6 +461,18 @@ relationships need to be supported, we can add more as the app evolves").
   relationship) is computed at read time by inverting the type - Parent/Child
   are a directional pair, Spouse/Sibling/Partner are self-inverse. This
   avoids ever storing two rows that could drift out of sync.
+- Contacts owned by different users may be linked when each contact is shared
+  with the other's owner. Sharing still grants view and edit access to the
+  contact itself. Only an owner can manage relationships on their contact;
+  either owner can remove the shared link. Revoking or leaving either share
+  hides the link on both sides; re-sharing makes the retained link visible
+  again. Share and relationship changes queue sync for both owned contacts.
+  Revocation cannot recall data already copied outside the application.
+- Google stores a relationship as a name rather than a local contact ID.
+  Import preserves cross-owner links and avoids re-adding a matching name.
+  Existing name-only relationships may need manual removal when creating a
+  link; Google-side copies are not a durable identifier for the local link.
+  Existing sync retry and hard-deletion propagation limitations still apply.
 - `related_person_id` is nullable to support a relationship that's just a
   free-text name (no link), needed both for manual entry (someone not in your
   contacts) and for Google sync, since Google's `relations` field only stores

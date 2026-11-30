@@ -260,7 +260,7 @@ func (s *Service) CreateRelationship(ctx context.Context, personID uuid.UUID, in
 	}
 	view, err := s.repo.CreateRelationship(ctx, personID, in)
 	if errors.Is(err, ErrRelatedPersonNotFound) {
-		return nil, ValidationErrors{{Field: "related_person_id", Message: "related person not found"}}, nil
+		return nil, ValidationErrors{{Field: "related_person_id", Message: "related person not found or contacts are not mutually shared"}}, nil
 	}
 	if errors.Is(err, ErrRelationshipExists) {
 		return nil, ValidationErrors{{Field: "type", Message: "this relationship already exists"}}, nil

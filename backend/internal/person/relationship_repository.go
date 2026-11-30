@@ -2,14 +2,17 @@ package person
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/scottfridlund/contacts/backend/internal/authn"
+	"github.com/scottfridlund/contacts/backend/internal/contactsync"
 )
 
 // ErrRelationshipExists is returned when a linked relationship of the same
@@ -17,7 +20,7 @@ import (
 var ErrRelationshipExists = errors.New("relationship already exists")
 
 // ErrRelatedPersonNotFound is returned when related_person_id does not
-// resolve to an existing, owner-scoped Person.
+// resolve to an owned Person or a mutually shared Person.
 var ErrRelatedPersonNotFound = errors.New("related person not found")
 
 // ErrTooManyRelationships is returned when a Person already has the maximum
@@ -28,29 +31,69 @@ var ErrTooManyRelationships = errors.New("this contact has reached the maximum n
 // a single Person's perspective, preventing unbounded growth.
 const MaxRelationshipsPerPerson = 50
 
+// p and rp are the source and target Person rows, respectively.
+const visibleRelationship = `(r.related_person_id IS NULL OR p.owner_id IS NOT DISTINCT FROM rp.owner_id OR (
+	EXISTS (SELECT 1 FROM person_shares WHERE person_id = p.id AND shared_with_user_id = rp.owner_id)
+	AND EXISTS (SELECT 1 FROM person_shares WHERE person_id = rp.id AND shared_with_user_id = p.owner_id)
+))`
+
 // CreateRelationship stores a new relationship from personID's perspective.
 func (r *Repository) CreateRelationship(ctx context.Context, personID uuid.UUID, in RelationshipInput) (*RelationshipView, error) {
-	if in.RelatedPersonID != nil {
-		if _, err := r.GetByID(ctx, *in.RelatedPersonID); err != nil {
-			if errors.Is(err, ErrNotFound) {
-				return nil, ErrRelatedPersonNotFound
-			}
-			return nil, fmt.Errorf("looking up related person: %w", err)
-		}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("beginning relationship creation: %w", err)
 	}
-
-	var relCount int
-	if err := r.pool.QueryRow(ctx, `SELECT count(*) FROM person_relationships WHERE person_id = $1`, personID).Scan(&relCount); err != nil {
-		return nil, fmt.Errorf("counting existing relationships: %w", err)
-	}
-	if relCount >= MaxRelationshipsPerPerson {
-		return nil, ErrTooManyRelationships
-	}
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	ownerID, owned := authn.UserID(ctx)
 	var ownerArg any
 	if owned {
 		ownerArg = ownerID
+	}
+	name := ""
+	var crossOwner bool
+	if in.RelatedPersonID != nil {
+		// Serialize opposite-direction creates of the same pair.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(LEAST($1::text, $2::text) || ':' || GREATEST($1::text, $2::text), 0))`, personID, *in.RelatedPersonID); err != nil {
+			return nil, fmt.Errorf("locking relationship pair: %w", err)
+		}
+		err := tx.QueryRow(ctx, `
+			SELECT target.display_name, source.owner_id IS DISTINCT FROM target.owner_id
+			FROM persons source JOIN persons target ON target.id = $2
+			WHERE source.id = $1 AND source.deleted_at IS NULL AND target.deleted_at IS NULL
+			  AND ($3::uuid IS NULL OR source.owner_id = $3)
+			  AND (source.owner_id IS NOT DISTINCT FROM target.owner_id OR (
+			    EXISTS (SELECT 1 FROM person_shares WHERE person_id = source.id AND shared_with_user_id = target.owner_id)
+			    AND EXISTS (SELECT 1 FROM person_shares WHERE person_id = target.id AND shared_with_user_id = source.owner_id)
+			  ))`, personID, *in.RelatedPersonID, ownerArg).Scan(&name, &crossOwner)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrRelatedPersonNotFound
+		}
+		if err != nil {
+			return nil, fmt.Errorf("looking up related person: %w", err)
+		}
+		var duplicate bool
+		err = tx.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM person_relationships
+			  WHERE (person_id = $1 AND related_person_id = $2 AND type = $3)
+			     OR (person_id = $2 AND related_person_id = $1 AND type = $4))`,
+			personID, *in.RelatedPersonID, string(in.Type), string(in.Type.Inverse())).Scan(&duplicate)
+		if err != nil {
+			return nil, fmt.Errorf("checking existing relationship: %w", err)
+		}
+		if duplicate {
+			return nil, ErrRelationshipExists
+		}
+	} else if in.RelatedPersonName != nil {
+		name = *in.RelatedPersonName
+	}
+
+	var relCount int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM person_relationships WHERE person_id = $1`, personID).Scan(&relCount); err != nil {
+		return nil, fmt.Errorf("counting existing relationships: %w", err)
+	}
+	if relCount >= MaxRelationshipsPerPerson {
+		return nil, ErrTooManyRelationships
 	}
 
 	const q = `
@@ -59,7 +102,7 @@ func (r *Repository) CreateRelationship(ctx context.Context, personID uuid.UUID,
 		RETURNING id, created_at`
 	var id uuid.UUID
 	var createdAt time.Time
-	err := r.pool.QueryRow(ctx, q, ownerArg, personID, in.RelatedPersonID, in.RelatedPersonName, string(in.Type)).Scan(&id, &createdAt)
+	err = tx.QueryRow(ctx, q, ownerArg, personID, in.RelatedPersonID, in.RelatedPersonName, string(in.Type)).Scan(&id, &createdAt)
 	if err != nil {
 		var pgErr interface{ SQLState() string }
 		if errors.As(err, &pgErr) && pgErr.SQLState() == "23505" {
@@ -68,15 +111,13 @@ func (r *Repository) CreateRelationship(ctx context.Context, personID uuid.UUID,
 		return nil, fmt.Errorf("creating relationship: %w", err)
 	}
 
-	name := ""
-	if in.RelatedPersonName != nil {
-		name = *in.RelatedPersonName
-	}
-	if in.RelatedPersonID != nil {
-		related, err := r.GetByID(ctx, *in.RelatedPersonID)
-		if err == nil {
-			name = related.DisplayName
+	if crossOwner {
+		if err := enqueueRelationshipChanges(ctx, tx, []uuid.UUID{personID, *in.RelatedPersonID}); err != nil {
+			return nil, err
 		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("committing relationship creation: %w", err)
 	}
 	return &RelationshipView{
 		ID:                id,
@@ -98,20 +139,26 @@ func (r *Repository) ListRelationships(ctx context.Context, personID uuid.UUID) 
 		ownerArg = ownerID
 	}
 
-	const q = `
+	q := `
 		SELECT r.id, r.type, false AS is_reverse, r.related_person_id, r.related_person_name,
-		       rp.display_name, (rp.deleted_at IS NOT NULL), r.created_at
+		       rp.display_name, (rp.deleted_at IS NOT NULL), r.created_at,
+		       (rp.id IS NOT NULL AND p.owner_id IS DISTINCT FROM rp.owner_id)
 		FROM person_relationships r
+		JOIN persons p ON p.id = r.person_id
 		LEFT JOIN persons rp ON rp.id = r.related_person_id
-		WHERE r.person_id = $1 AND ($2::uuid IS NULL OR r.owner_id = $2)
+		WHERE r.person_id = $1 AND ($2::uuid IS NULL OR (p.owner_id = $2 AND r.owner_id = $2))
+		  AND ` + visibleRelationship + `
 
 		UNION ALL
 
 		SELECT r.id, r.type, true AS is_reverse, r.person_id, NULL,
-		       p.display_name, (p.deleted_at IS NOT NULL), r.created_at
+		       p.display_name, (p.deleted_at IS NOT NULL), r.created_at,
+		       (p.owner_id IS DISTINCT FROM rp.owner_id)
 		FROM person_relationships r
 		JOIN persons p ON p.id = r.person_id
-		WHERE r.related_person_id = $1 AND ($2::uuid IS NULL OR r.owner_id = $2)
+		JOIN persons rp ON rp.id = r.related_person_id
+		WHERE r.related_person_id = $1 AND ($2::uuid IS NULL OR rp.owner_id = $2)
+		  AND ` + visibleRelationship + `
 
 		ORDER BY created_at ASC`
 
@@ -132,8 +179,9 @@ func (r *Repository) ListRelationships(ctx context.Context, personID uuid.UUID) 
 			resolvedName      *string
 			resolvedDeleted   bool
 			createdAt         time.Time
+			crossOwner        bool
 		)
-		if err := rows.Scan(&id, &relType, &isReverse, &relatedPersonID, &relatedPersonName, &resolvedName, &resolvedDeleted, &createdAt); err != nil {
+		if err := rows.Scan(&id, &relType, &isReverse, &relatedPersonID, &relatedPersonName, &resolvedName, &resolvedDeleted, &createdAt, &crossOwner); err != nil {
 			return nil, fmt.Errorf("scanning relationship: %w", err)
 		}
 		t := RelationType(relType)
@@ -153,6 +201,7 @@ func (r *Repository) ListRelationships(ctx context.Context, personID uuid.UUID) 
 			RelatedPersonID:      relatedPersonID,
 			RelatedPersonName:    name,
 			RelatedPersonDeleted: resolvedDeleted,
+			CrossOwner:           crossOwner,
 			CreatedAt:            createdAt,
 		})
 	}
@@ -174,11 +223,14 @@ func (r *Repository) ListIncomingRelationships(ctx context.Context, personID uui
 		ownerArg = ownerID
 	}
 
-	const q = `
-		SELECT r.id, r.type, r.person_id, p.display_name, (p.deleted_at IS NOT NULL), r.created_at
+	q := `
+		SELECT r.id, r.type, r.person_id, p.display_name, (p.deleted_at IS NOT NULL), r.created_at,
+		       (p.owner_id IS DISTINCT FROM rp.owner_id)
 		FROM person_relationships r
 		JOIN persons p ON p.id = r.person_id
-		WHERE r.related_person_id = $1 AND ($2::uuid IS NULL OR r.owner_id = $2)
+		JOIN persons rp ON rp.id = r.related_person_id
+		WHERE r.related_person_id = $1 AND ($2::uuid IS NULL OR rp.owner_id = $2)
+		  AND ` + visibleRelationship + `
 		ORDER BY r.created_at ASC`
 
 	rows, err := r.pool.Query(ctx, q, personID, ownerArg)
@@ -196,8 +248,9 @@ func (r *Repository) ListIncomingRelationships(ctx context.Context, personID uui
 			displayName string
 			deleted     bool
 			createdAt   time.Time
+			crossOwner  bool
 		)
-		if err := rows.Scan(&id, &relType, &ownerPerson, &displayName, &deleted, &createdAt); err != nil {
+		if err := rows.Scan(&id, &relType, &ownerPerson, &displayName, &deleted, &createdAt, &crossOwner); err != nil {
 			return nil, fmt.Errorf("scanning incoming relationship: %w", err)
 		}
 		views = append(views, RelationshipView{
@@ -206,6 +259,7 @@ func (r *Repository) ListIncomingRelationships(ctx context.Context, personID uui
 			RelatedPersonID:      &ownerPerson,
 			RelatedPersonName:    displayName,
 			RelatedPersonDeleted: deleted,
+			CrossOwner:           crossOwner,
 			CreatedAt:            createdAt,
 		})
 	}
@@ -219,18 +273,84 @@ func (r *Repository) ListIncomingRelationships(ctx context.Context, personID uui
 // owner. personID must be either the row's person_id or related_person_id,
 // so a relationship can be deleted from either side's page.
 func (r *Repository) DeleteRelationship(ctx context.Context, personID, relationshipID uuid.UUID) error {
-	q := `DELETE FROM person_relationships WHERE id = $1 AND (person_id = $2 OR related_person_id = $2)`
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning relationship deletion: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := `DELETE FROM person_relationships r
+		USING persons p
+		WHERE r.id = $1 AND (r.person_id = $2 OR r.related_person_id = $2) AND p.id = $2`
 	args := []any{relationshipID, personID}
 	if ownerID, ok := authn.UserID(ctx); ok {
-		q += ` AND owner_id = $3`
+		q += ` AND p.owner_id = $3
+			AND (r.owner_id = $3 OR EXISTS (
+			  SELECT 1 FROM persons source JOIN persons target ON target.id = r.related_person_id
+			  WHERE source.id = r.person_id
+			    AND EXISTS (SELECT 1 FROM person_shares WHERE person_id = source.id AND shared_with_user_id = target.owner_id)
+			    AND EXISTS (SELECT 1 FROM person_shares WHERE person_id = target.id AND shared_with_user_id = source.owner_id)
+			))`
 		args = append(args, ownerID)
 	}
-	tag, err := r.pool.Exec(ctx, q, args...)
+	q += ` RETURNING r.person_id, r.related_person_id,
+		COALESCE((SELECT source.owner_id IS DISTINCT FROM target.owner_id
+			FROM persons source JOIN persons target ON target.id = r.related_person_id
+			WHERE source.id = r.person_id), false)`
+	var sourceID uuid.UUID
+	var targetID *uuid.UUID
+	var crossOwner bool
+	err = tx.QueryRow(ctx, q, args...).Scan(&sourceID, &targetID, &crossOwner)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("deleting relationship: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+	if crossOwner {
+		if err := enqueueRelationshipChanges(ctx, tx, []uuid.UUID{sourceID, *targetID}); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing relationship deletion: %w", err)
+	}
+	return nil
+}
+
+// enqueueRelationshipChanges commits both owner-scoped sync jobs with the
+// relationship mutation so neither side can miss its export.
+func enqueueRelationshipChanges(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) error {
+	rows, err := tx.Query(ctx, `
+		SELECT id, first_name, middle_names, last_name, display_name, nickname, pronouns,
+		       birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields,
+		       is_favorite, labels, created_at, updated_at, deleted_at, owner_id, NULL::text
+		FROM persons WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL`, ids)
+	if err != nil {
+		return fmt.Errorf("loading relationship contacts: %w", err)
+	}
+	var people []*Person
+	for rows.Next() {
+		p, err := scanPersonAccessible(rows)
+		if err != nil {
+			rows.Close()
+			return fmt.Errorf("reading relationship contact: %w", err)
+		}
+		people = append(people, p)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return fmt.Errorf("reading relationship contacts: %w", err)
+	}
+	for _, p := range people {
+		snapshot, err := json.Marshal(p.Snapshot(p.OwnerID))
+		if err != nil {
+			return fmt.Errorf("marshalling relationship sync snapshot: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO sync_jobs (owner_id, person_id, kind, snapshot, status)
+			VALUES ($1, $2, $3, $4, $5)`, p.OwnerID, p.ID, contactsync.ChangeKindUpdated, snapshot, contactsync.JobStatusPending); err != nil {
+			return fmt.Errorf("queuing relationship sync: %w", err)
+		}
 	}
 	return nil
 }
@@ -253,7 +373,9 @@ func (r *Repository) ReplaceRelationships(ctx context.Context, personID uuid.UUI
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `DELETE FROM person_relationships WHERE person_id = $1 AND ($2::uuid IS NULL OR owner_id = $2)`, personID, ownerArg); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM person_relationships r WHERE person_id = $1 AND ($2::uuid IS NULL OR owner_id = $2)
+		AND NOT EXISTS (SELECT 1 FROM persons source JOIN persons target ON target.id = r.related_person_id
+			WHERE source.id = r.person_id AND source.owner_id IS DISTINCT FROM target.owner_id)`, personID, ownerArg); err != nil {
 		return fmt.Errorf("clearing existing relationships: %w", err)
 	}
 	for _, in := range desired {
