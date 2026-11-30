@@ -1132,7 +1132,7 @@ func TestServiceCreateShare(t *testing.T) {
 	}
 }
 
-func TestServiceCreateShareNotifiesSync(t *testing.T) {
+func TestServiceCreateShareDoesNotEnqueueDuplicateNotification(t *testing.T) {
 	notifier := &memNotifier{}
 	svc := NewService(newMemStore(), notifier)
 	ctx := context.Background()
@@ -1141,8 +1141,15 @@ func TestServiceCreateShareNotifiesSync(t *testing.T) {
 	if _, verrs, err := svc.CreateShare(ctx, p.ID, "friend@example.com"); err != nil || verrs.HasErrors() {
 		t.Fatalf("CreateShare: %v %v", verrs, err)
 	}
-	if len(notifier.events) != 1 || notifier.events[0].Snapshot.ID != p.ID || notifier.events[0].Kind != contactsync.ChangeKindUpdated {
-		t.Fatalf("share notification = %+v", notifier.events)
+	if len(notifier.events) != 0 {
+		t.Fatalf("share enqueued an extra notification: %+v", notifier.events)
+	}
+}
+
+func TestRepositoryCreateShareRejectsBlankRecipientWithoutQueuing(t *testing.T) {
+	repo := NewRepository(nil)
+	if _, err := repo.CreateShare(context.Background(), uuid.New(), "  "); !errors.Is(err, ErrShareUserNotFound) {
+		t.Fatalf("blank recipient: got %v, want ErrShareUserNotFound", err)
 	}
 }
 

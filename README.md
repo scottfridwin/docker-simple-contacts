@@ -249,7 +249,8 @@ account also removes their share on the next sync, without
 deleting the owner's contact or Google copy. The recipient's sync links are
 removed; copies in any other connected Google accounts are not deleted.
 A later import of one of those copies can create a separate contact.
-Creating a share queues an update for the recipient's connected accounts.
+Creating a share atomically queues an update for the recipient's connected
+accounts; if the job cannot be queued, the share is not created.
 When the owner revokes a share, the recipient's links are removed without
 deleting the recipient's Google copies. Recipient sync does not modify the
 owner's relationships or overwrite relationships in the recipient's copy.

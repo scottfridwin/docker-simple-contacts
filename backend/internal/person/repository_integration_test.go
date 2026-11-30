@@ -4,6 +4,7 @@ package person
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -342,6 +343,21 @@ func TestRepositorySharing(t *testing.T) {
 	if share.SharedWithUserID != recipient {
 		t.Fatalf("share resolved to %v, want recipient %v", share.SharedWithUserID, recipient)
 	}
+	var jobOwner uuid.UUID
+	var jobKind string
+	var snapshotJSON []byte
+	err = pool.QueryRow(ctx, `SELECT owner_id, kind, snapshot FROM sync_jobs WHERE person_id = $1`, created.ID).
+		Scan(&jobOwner, &jobKind, &snapshotJSON)
+	if err != nil {
+		t.Fatalf("share sync job: %v", err)
+	}
+	var snapshot contactsync.PersonSnapshot
+	if err := json.Unmarshal(snapshotJSON, &snapshot); err != nil {
+		t.Fatalf("decode share sync snapshot: %v", err)
+	}
+	if jobOwner != owner || jobKind != string(contactsync.ChangeKindUpdated) || snapshot.ID != created.ID || snapshot.FirstName != created.FirstName {
+		t.Fatalf("unexpected share sync job: owner=%v kind=%s snapshot=%+v", jobOwner, jobKind, snapshot)
+	}
 	if _, err := repo.CreateShare(ownerCtx, created.ID, "share-recipient@example.com"); !errors.Is(err, ErrShareExists) {
 		t.Fatalf("duplicate share = %v, want ErrShareExists", err)
 	}
@@ -413,13 +429,13 @@ func TestRepositorySharing(t *testing.T) {
 	if _, err := repo.GetByID(recipientCtx, created.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("recipient strict GetByID = %v, want ErrNotFound (shared access must not extend to relationships/delete)", err)
 	}
+	if _, err := repo.CreateShare(recipientCtx, created.ID, "share-stranger@example.com"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("recipient re-share via repository = %v, want ErrNotFound", err)
+	}
 	if err := repo.SoftDelete(recipientCtx, created.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("recipient SoftDelete = %v, want ErrNotFound", err)
 	}
-	// repo.CreateShare itself has no owner check (that's enforced one layer
-	// up, by Service.CreateShare's GetByID pre-check) - exercise the real
-	// Service on top of this same repo to confirm the recipient is
-	// rejected end-to-end.
+	// Exercise the real service to confirm re-sharing is rejected end-to-end.
 	svc := NewService(repo)
 	if _, _, err := svc.CreateShare(recipientCtx, created.ID, "share-stranger@example.com"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("recipient re-share via Service = %v, want ErrNotFound", err)
@@ -442,6 +458,40 @@ func TestRepositorySharing(t *testing.T) {
 	}
 	if _, err := repo.GetAccessible(recipientCtx, created.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("recipient GetAccessible after revoke = %v, want ErrNotFound", err)
+	}
+}
+
+func TestShareCreationRollsBackWhenSyncJobFails(t *testing.T) {
+	pool := newTestPool(t)
+	repo := NewRepository(pool)
+	ctx := context.Background()
+	owner := createTestUser(t, ctx, pool, "share-atomic-owner")
+	createTestUser(t, ctx, pool, "share-atomic-recipient")
+	ownerCtx := authn.WithUserID(ctx, owner)
+	created, err := repo.Create(ownerCtx, &Person{FirstName: "Atomic", LastName: "Share", CustomFields: map[string]any{}})
+	if err != nil {
+		t.Fatalf("create person: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM persons WHERE id = $1", created.ID) })
+
+	constraint := fmt.Sprintf("ALTER TABLE sync_jobs ADD CONSTRAINT test_share_job_failure CHECK (person_id <> '%s'::uuid) NOT VALID", created.ID)
+	if _, err := pool.Exec(ctx, constraint); err != nil {
+		t.Fatalf("add test constraint: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "ALTER TABLE sync_jobs DROP CONSTRAINT IF EXISTS test_share_job_failure") })
+
+	if _, err := repo.CreateShare(ownerCtx, created.ID, "share-atomic-recipient@example.com"); err == nil {
+		t.Fatal("expected share creation to fail when the sync job cannot be inserted")
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM person_shares WHERE person_id = $1`, created.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("share count = %d, err=%v; want zero", count, err)
+	}
+	if _, err := pool.Exec(ctx, "ALTER TABLE sync_jobs DROP CONSTRAINT test_share_job_failure"); err != nil {
+		t.Fatalf("drop test constraint: %v", err)
+	}
+	if _, err := repo.CreateShare(ownerCtx, created.ID, "share-atomic-recipient@example.com"); err != nil {
+		t.Fatalf("retry share creation: %v", err)
 	}
 }
 

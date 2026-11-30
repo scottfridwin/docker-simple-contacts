@@ -76,13 +76,39 @@ func (r *Repository) CreateShare(ctx context.Context, personID uuid.UUID, email 
 		return nil, ErrTooManyShares
 	}
 
+	ownerID, owned := authn.UserID(ctx)
 	const q = `
-		INSERT INTO person_shares (person_id, shared_with_user_id)
-		VALUES ($1, $2)
-		RETURNING id, created_at`
+		WITH created_share AS (
+			INSERT INTO person_shares (person_id, shared_with_user_id)
+			SELECT p.id, $2 FROM persons p
+			WHERE p.id = $1 AND p.deleted_at IS NULL
+			  AND (NOT $4 OR p.owner_id = $3)
+			RETURNING id, created_at
+		), queued AS (
+			INSERT INTO sync_jobs (owner_id, person_id, kind, snapshot)
+			SELECT p.owner_id, p.id, 'updated', jsonb_build_object(
+				'id', p.id, 'owner_id', p.owner_id,
+				'first_name', p.first_name, 'middle_names', p.middle_names,
+				'last_name', p.last_name, 'display_name', p.display_name,
+				'nickname', p.nickname, 'pronouns', p.pronouns,
+				'birthdate', p.birthdate, 'emails', p.emails,
+				'phone_numbers', p.phone_numbers, 'addresses', p.addresses,
+				'organization', p.organization, 'notes', p.notes,
+				'custom_fields', p.custom_fields, 'labels', p.labels,
+				'is_favorite', p.is_favorite, 'created_at', p.created_at,
+				'updated_at', p.updated_at
+			)
+			FROM persons p, created_share
+			WHERE p.id = $1
+			RETURNING id
+		)
+		SELECT created_share.id, created_share.created_at FROM created_share, queued`
 	var id uuid.UUID
 	var createdAt time.Time
-	if err := r.pool.QueryRow(ctx, q, personID, recipientID).Scan(&id, &createdAt); err != nil {
+	if err := r.pool.QueryRow(ctx, q, personID, recipientID, ownerID, owned).Scan(&id, &createdAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
 		var pgErr interface{ SQLState() string }
 		if errors.As(err, &pgErr) && pgErr.SQLState() == "23505" {
 			return nil, ErrShareExists
