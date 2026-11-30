@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -876,6 +877,172 @@ func TestScenario_DeleteInContacts(t *testing.T) {
 	remote, ok := sc.server.get(resourceName)
 	if !ok || !remote.Metadata.Deleted {
 		t.Errorf("expected the Google contact to be deleted, got ok=%v remote=%+v", ok, remote)
+	}
+}
+
+func TestScenario_RestoreDeletedGoogleContact(t *testing.T) {
+	for _, purged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("purged=%t", purged), func(t *testing.T) {
+			sc := newScenario(t)
+			local, oldRemoteID := sc.linked("Grace", "Hopper")
+			cursorBeforeDelete := sc.account.SyncCursor
+			if err := sc.people.Delete(sc.ctx, local.ID); err != nil {
+				t.Fatalf("delete local: %v", err)
+			}
+			if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindDeleted, Snapshot: local.Snapshot(nil)}); err != nil {
+				t.Fatalf("sync deletion: %v", err)
+			}
+			if purged {
+				sc.server.mu.Lock()
+				delete(sc.server.contacts, oldRemoteID)
+				delete(sc.server.versions, oldRemoteID)
+				sc.server.mu.Unlock()
+			}
+			if err := sc.people.Restore(sc.ctx, local.ID); err != nil {
+				t.Fatalf("restore local: %v", err)
+			}
+			restored, err := sc.people.Get(sc.ctx, local.ID)
+			if err != nil {
+				t.Fatalf("get restored: %v", err)
+			}
+			job := contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindRestored, Snapshot: restored.Snapshot(restored.OwnerID)}
+			nickname := "Amazing Grace"
+			if _, verrs, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Nickname: &nickname, NicknameSet: true}); err != nil || verrs.HasErrors() {
+				t.Fatalf("edit after restore: errors=%v err=%v", verrs, err)
+			}
+			// Replay the old tombstone after recreating, as can happen with a
+			// delayed or repeated incremental response.
+			sc.account.SyncCursor = cursorBeforeDelete
+			if err := sc.sync(job); err != nil {
+				t.Fatalf("sync restore: %v", err)
+			}
+			link, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID)
+			if err != nil || link.RemoteID == "" || link.RemoteID == oldRemoteID {
+				t.Fatalf("expected replacement link, got %+v err=%v", link, err)
+			}
+			if err := sc.sync(job); err != nil {
+				t.Fatalf("repeat restore: %v", err)
+			}
+			remotes := sc.server.all()
+			if len(remotes) != 1 || remotes[0].ResourceName != link.RemoteID {
+				t.Fatalf("expected one replacement Google contact, got %+v", remotes)
+			}
+			if len(remotes[0].Nicknames) != 1 || remotes[0].Nicknames[0].Value != nickname {
+				t.Fatalf("latest local edit was not exported: %+v", remotes[0].Nicknames)
+			}
+		})
+	}
+}
+
+func TestScenario_RestoreKeepsExistingGoogleContact(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Katherine", "Johnson")
+	if err := sc.people.Delete(sc.ctx, local.ID); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := sc.people.Restore(sc.ctx, local.ID); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindRestored, Snapshot: local.Snapshot(nil)}); err != nil {
+		t.Fatalf("sync restore: %v", err)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindDeleted, Snapshot: local.Snapshot(nil)}); err != nil {
+		t.Fatalf("sync delayed deletion: %v", err)
+	}
+	link, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID)
+	remotes := sc.server.all()
+	if err != nil || link.RemoteID != remoteID || len(remotes) != 1 || remotes[0].Metadata.Deleted {
+		t.Fatalf("existing Google contact was not preserved: link=%+v err=%v", link, err)
+	}
+}
+
+func TestScenario_RestoreDoesNotRecreateOnUnrelated404(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Mary", "Jackson")
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/contactGroups" {
+			http.Error(w, "group lookup not found", http.StatusNotFound)
+			return
+		}
+		sc.server.handle(w, r)
+	}))
+	defer proxy.Close()
+	sc.adapter.cfg.PeopleBaseURL = proxy.URL
+	err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindRestored, Snapshot: local.Snapshot(nil)})
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+		t.Fatalf("expected original group lookup error, got %v", err)
+	}
+	link, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID)
+	if err != nil || link.RemoteID != remoteID || len(sc.server.all()) != 1 {
+		t.Fatalf("unrelated 404 changed Google contact: link=%+v err=%v", link, err)
+	}
+}
+
+func TestScenario_UpdateDoesNotRecreateDeletedGoogleContact(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Mary", "Jackson")
+	sc.server.delete(remoteID, time.Now())
+	err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: local.Snapshot(nil)})
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+		t.Fatalf("expected deleted Google contact error, got %v", err)
+	}
+	if remotes := sc.server.all(); len(remotes) != 0 {
+		t.Fatalf("ordinary update recreated a deleted Google contact: %+v", remotes)
+	}
+}
+
+type failingLinkWriteStore struct {
+	recordLinkStore
+	err error
+}
+
+func (s *failingLinkWriteStore) Upsert(context.Context, *contactsync.RecordLink) error {
+	return s.err
+}
+
+func TestScenario_RestoreReportsLinkFailure(t *testing.T) {
+	sc := newScenario(t)
+	local, _ := sc.linked("Dorothy", "Vaughan")
+	if err := sc.people.Delete(sc.ctx, local.ID); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindDeleted, Snapshot: local.Snapshot(nil)}); err != nil {
+		t.Fatalf("sync deletion: %v", err)
+	}
+	if err := sc.people.Restore(sc.ctx, local.ID); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	linkErr := errors.New("link storage unavailable")
+	sc.adapter.links = &failingLinkWriteStore{recordLinkStore: sc.links, err: linkErr}
+	err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindRestored, Snapshot: local.Snapshot(nil)})
+	if !errors.Is(err, linkErr) {
+		t.Fatalf("expected link error, got %v", err)
+	}
+	sc.adapter.links = sc.links
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindRestored, Snapshot: local.Snapshot(nil)}); err != nil {
+		t.Fatalf("retry restore: %v", err)
+	}
+	link, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID)
+	remotes := sc.server.all()
+	if err != nil || len(remotes) != 1 || link.RemoteID != remotes[0].ResourceName {
+		t.Fatalf("retry should link the already-created contact: link=%+v remotes=%+v err=%v", link, remotes, err)
+	}
+}
+
+func TestRestoreRejectsMultipleTaggedReplacements(t *testing.T) {
+	sc := newScenario(t)
+	local, _ := sc.linked("Dorothy", "Vaughan")
+	sc.server.seed(googlePerson{
+		Names:       []googleName{{GivenName: "Dorothy", FamilyName: "Vaughan"}},
+		UserDefined: []googleUserDefined{{Key: localIDUserDefinedKey, Value: local.ID.String()}},
+	})
+	_, err := sc.adapter.findRestoredRemote(sc.ctx, contactsync.AuthSession{
+		AccessToken: *sc.account.AccessToken, ProviderAccountID: sc.account.ProviderAccountID,
+	}, sc.account.ID, local.ID)
+	if err == nil || !strings.Contains(err.Error(), "multiple google contacts") {
+		t.Fatalf("expected ambiguous replacement error, got %v", err)
 	}
 }
 

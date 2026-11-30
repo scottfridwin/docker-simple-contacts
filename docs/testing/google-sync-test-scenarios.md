@@ -210,6 +210,13 @@ should not attempt to delete it from Google again in a way that errors (see
 the tombstone-for-unknown-contact handling: deleting an already-gone remote
 record is a no-op, `DeleteRecord` on an empty/blank remote id also no-ops).
 
+**Restore:** If the deleted Google record is no longer available, a restore
+job creates a new Google contact and updates its link using the current local
+data. If the Google record still exists, it is updated in place. A delayed
+delete job or tombstone for the old Google record must not undo the restore.
+Previously exhausted restore jobs need a targeted retry after deploying this
+fix; a full resync alone does not retry them.
+
 ## 7. New contact added in both locations - what decides "same person"?
 
 **FIXED (2026-09-10):** A new contact with no `contacts_local_id` tag now

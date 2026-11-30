@@ -234,7 +234,8 @@ name-only so the information isn't lost.
 
 **Delete behavior:** soft delete with recycle-bin semantics. Deleted records are
 excluded from reads and permanently purged after `PURGE_AFTER_DAYS` (default 30)
-by a background job.
+by a background job. Restoring a contact queues sync; if its linked Google
+contact was deleted, sync recreates it under a new Google record ID.
 
 **Sharing:** an owner can share an individual contact with another account by
 exact email match (the recipient must have logged in at least once). The

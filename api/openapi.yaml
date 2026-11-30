@@ -189,6 +189,9 @@ paths:
         schema: { type: string, format: uuid }
     post:
       summary: Restore a deleted person
+      description: >
+        Restores the local contact and queues sync. If its linked Google
+        contact was deleted, sync recreates it with a new Google record ID.
       operationId: restorePerson
       responses:
         '204': { description: Restored }
