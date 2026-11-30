@@ -830,9 +830,16 @@ func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID
 func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session contactsync.AuthSession, job contactsync.Job) error {
 	remoteID := a.remoteIDFor(ctx, accountID, job.PersonID)
 	if job.Kind == contactsync.ChangeKindDeleted || job.Kind == contactsync.ChangeKindHardDeleted {
+		if _, err := a.people.Get(ctx, job.PersonID); err == nil {
+			a.logger.Info("skipping deletion for restored person", "account_id", accountID, "person_id", job.PersonID)
+			return nil
+		} else if !errors.Is(err, person.ErrNotFound) {
+			return fmt.Errorf("checking deletion for person %s: %w", job.PersonID, err)
+		}
 		return a.DeleteRecord(ctx, session, remoteID)
 	}
-	if _, err := a.people.Get(ctx, job.PersonID); err != nil {
+	current, err := a.people.Get(ctx, job.PersonID)
+	if err != nil {
 		if errors.Is(err, person.ErrNotFound) {
 			a.logger.Info("skipping sync job for inaccessible person", "account_id", accountID, "person_id", job.PersonID)
 			return nil
@@ -840,15 +847,76 @@ func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session
 		return fmt.Errorf("checking access to person %s: %w", job.PersonID, err)
 	}
 	record := snapshotToRecord(job.Snapshot)
+	if job.Kind == contactsync.ChangeKindRestored {
+		record = snapshotToRecord(current.Snapshot(current.OwnerID))
+	}
 	record.ExternalID = remoteID
 	record = a.attachRelationsForExport(ctx, job.Snapshot.ID, job.Snapshot.UpdatedAt, record)
 	record = a.attachPhotoForExport(ctx, job.Snapshot.ID, record)
 	providerRecord, err := a.UpsertRecord(ctx, session, record)
 	if err != nil {
+		var apiErr *apiError
+		if job.Kind == contactsync.ChangeKindRestored && remoteID != "" && errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+			deleted, checkErr := a.remoteContactDeleted(ctx, session, remoteID)
+			if checkErr != nil {
+				return checkErr
+			}
+			if deleted {
+				replacement, findErr := a.findRestoredRemote(ctx, session, accountID, job.PersonID)
+				if findErr != nil {
+					return findErr
+				}
+				record.ExternalID = replacement
+				providerRecord, err = a.UpsertRecord(ctx, session, record)
+				if err != nil {
+					return fmt.Errorf("recreating restored google contact for person %s: %w", job.PersonID, err)
+				}
+				if err := a.links.Upsert(ctx, &contactsync.RecordLink{
+					SyncAccountID: accountID, PersonID: job.PersonID, RemoteID: providerRecord.Record.ExternalID,
+				}); err != nil {
+					return fmt.Errorf("linking recreated google contact for person %s: %w", job.PersonID, err)
+				}
+				return nil
+			}
+		}
 		return err
 	}
 	a.linkRecord(ctx, accountID, job.PersonID, providerRecord.Record.ExternalID)
 	return nil
+}
+
+func (a *Adapter) findRestoredRemote(ctx context.Context, session contactsync.AuthSession, accountID, personID uuid.UUID) (string, error) {
+	cursor := ""
+	match := ""
+	for {
+		page, err := a.ListChanges(ctx, session, cursor)
+		if err != nil {
+			return "", fmt.Errorf("finding restored google contact for person %s: %w", personID, err)
+		}
+		for _, remote := range page.Records {
+			if remote.Record.Tombstone.Deleted || fieldString(remote.Record.Fields, "local_id") != personID.String() {
+				continue
+			}
+			if match != "" && match != remote.Record.ExternalID {
+				return "", fmt.Errorf("multiple google contacts match restored person %s", personID)
+			}
+			match = remote.Record.ExternalID
+		}
+		if !page.HasMore {
+			break
+		}
+		cursor = page.NextCursor
+	}
+	if match != "" {
+		link, err := a.links.GetByRemoteID(ctx, accountID, match)
+		if err != nil && !errors.Is(err, contactsync.ErrLinkNotFound) {
+			return "", fmt.Errorf("checking replacement google contact link: %w", err)
+		}
+		if err == nil && link.PersonID != personID {
+			return "", fmt.Errorf("replacement google contact %s is already linked to another person", match)
+		}
+	}
+	return match, nil
 }
 
 func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, session contactsync.AuthSession, cursor string) (string, int, bool, error) {
@@ -940,9 +1008,9 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 			remoteID := a.remoteIDFor(ctx, accountID, rows[i].ID)
 			isLinkedShare := remoteID != "" && sharedWithViewer(ctx, &rows[i])
 			if a.cfg.DryRun && isLinkedShare {
-				deleted, err := a.sharedRemoteDeleted(ctx, session, remoteID)
+				deleted, err := a.remoteContactDeleted(ctx, session, remoteID)
 				if err != nil {
-					return err
+					return fmt.Errorf("%w: %w", errLeaveShare, err)
 				}
 				if deleted {
 					deletedShared = append(deletedShared, rows[i].ID)
@@ -955,9 +1023,9 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 			if upsertErr != nil {
 				var apiErr *apiError
 				if isLinkedShare && errors.As(upsertErr, &apiErr) && apiErr.Status == http.StatusNotFound {
-					deleted, err := a.sharedRemoteDeleted(ctx, session, remoteID)
+					deleted, err := a.remoteContactDeleted(ctx, session, remoteID)
 					if err != nil {
-						return err
+						return fmt.Errorf("%w: %w", errLeaveShare, err)
 					}
 					if deleted {
 						deletedShared = append(deletedShared, rows[i].ID)
@@ -989,14 +1057,14 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 	return nil
 }
 
-func (a *Adapter) sharedRemoteDeleted(ctx context.Context, session contactsync.AuthSession, remoteID string) (bool, error) {
+func (a *Adapter) remoteContactDeleted(ctx context.Context, session contactsync.AuthSession, remoteID string) (bool, error) {
 	remote, err := a.getContact(ctx, session.AccessToken, remoteID)
 	if err != nil {
 		var apiErr *apiError
 		if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
 			return true, nil
 		}
-		return false, fmt.Errorf("%w: checking google contact %s: %w", errLeaveShare, remoteID, err)
+		return false, fmt.Errorf("checking google contact %s: %w", remoteID, err)
 	}
 	return remote.Metadata.Deleted, nil
 }
@@ -1052,6 +1120,16 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 		if existing, err := a.people.Get(ctx, existingID); err == nil {
 			a.logger.Info("google sync mergeRemoteRecord: matched existing local person by remote link", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", existing.ID, "tagged_local_id", localID)
 			return a.reconcileExisting(ctx, accountID, session, existing, remoteModel, remote, pending)
+		}
+	}
+
+	if remote.Record.Tombstone.Deleted && localID != nil && a.links != nil {
+		link, err := a.links.Get(ctx, accountID, *localID)
+		if err != nil && !errors.Is(err, contactsync.ErrLinkNotFound) {
+			return fmt.Errorf("checking link for google tombstone %s: %w", remote.Record.ExternalID, err)
+		}
+		if err == nil && link.RemoteID != remote.Record.ExternalID {
+			return nil
 		}
 	}
 
