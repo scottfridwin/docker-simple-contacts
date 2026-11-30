@@ -335,6 +335,12 @@ paths:
         schema: { type: string, format: uuid }
     delete:
       summary: Remove the caller's own access to a contact shared with them (recipient-only)
+      description: >
+        Removes the share and the recipient's sync links without deleting the
+        owner's contact or existing copies in other Google accounts, which may
+        later be imported as separate contacts. Deleting a shared contact in
+        the recipient's connected Google account also removes the share when
+        the deletion is imported by sync.
       operationId: leaveShare
       responses:
         '204': { description: Left }

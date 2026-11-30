@@ -21,6 +21,7 @@ import (
 	"github.com/scottfridlund/contacts/backend/internal/authn"
 	"github.com/scottfridlund/contacts/backend/internal/contactsync"
 	"github.com/scottfridlund/contacts/backend/internal/person"
+	"github.com/scottfridlund/contacts/backend/internal/secretbox"
 )
 
 // These tests run only with `-tags=integration` and require TEST_DATABASE_URL
@@ -96,7 +97,11 @@ func newScenario(t *testing.T) *scenario {
 	server := newFakeGoogleServer()
 	t.Cleanup(server.Close)
 
-	accounts := contactsync.NewRepository(pool)
+	box, err := secretbox.New(make([]byte, secretbox.KeySize))
+	if err != nil {
+		t.Fatalf("creating test token cipher: %v", err)
+	}
+	accounts := contactsync.NewRepository(pool, contactsync.WithTokenCipher(box))
 	links := contactsync.NewRecordLinkRepository(pool)
 	people := person.NewService(person.NewRepository(pool))
 
@@ -674,6 +679,185 @@ func TestScenario_DeleteInGoogle(t *testing.T) {
 	}
 }
 
+type failingLeaveShareService struct {
+	personService
+	err error
+}
+
+func (s *failingLeaveShareService) LeaveShare(context.Context, uuid.UUID) error {
+	return s.err
+}
+
+func TestScenario_DeleteSharedContactInGoogleLeavesShare(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		deletedAt time.Duration
+		failOnce  bool
+		fullSync  bool
+		expired   bool
+		dryRun    bool
+	}{
+		{name: "newer deletion", deletedAt: time.Hour},
+		{name: "older deletion and retry", deletedAt: -time.Hour, failOnce: true},
+		{name: "full sync and retry", deletedAt: time.Hour, fullSync: true, failOnce: true},
+		{name: "expired sync token", deletedAt: time.Hour, expired: true},
+		{name: "full sync in dry run", deletedAt: time.Hour, fullSync: true, dryRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := newScenario(t)
+			local := sc.createLocal("Jane", "Doe")
+			if err := sc.sync(contactsync.Job{}); err != nil {
+				t.Fatalf("sync owner: %v", err)
+			}
+			ownerLink, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID)
+			if err != nil {
+				t.Fatalf("owner link: %v", err)
+			}
+			ownerRemote, ok := sc.server.get(ownerLink.RemoteID)
+			if !ok {
+				t.Fatal("owner Google contact missing")
+			}
+			ownerBefore, err := sc.people.Get(sc.ctx, local.ID)
+			if err != nil {
+				t.Fatalf("owner contact: %v", err)
+			}
+
+			recipientID := createTestUser(t, sc.pool)
+			recipientCtx := authn.WithUserID(context.Background(), recipientID)
+			var email string
+			if err := sc.pool.QueryRow(sc.ctx, "SELECT email FROM users WHERE id = $1", recipientID).Scan(&email); err != nil {
+				t.Fatalf("recipient email: %v", err)
+			}
+			if _, verrs, err := sc.people.CreateShare(sc.ctx, local.ID, email); err != nil || verrs.HasErrors() {
+				t.Fatalf("share: errors=%v err=%v", verrs, err)
+			}
+			otherRecipientID := createTestUser(t, sc.pool)
+			var otherEmail string
+			if err := sc.pool.QueryRow(sc.ctx, "SELECT email FROM users WHERE id = $1", otherRecipientID).Scan(&otherEmail); err != nil {
+				t.Fatalf("other recipient email: %v", err)
+			}
+			if _, verrs, err := sc.people.CreateShare(sc.ctx, local.ID, otherEmail); err != nil || verrs.HasErrors() {
+				t.Fatalf("other share: errors=%v err=%v", verrs, err)
+			}
+
+			token := "recipient-token"
+			account, err := sc.accounts.Create(recipientCtx, &contactsync.Account{
+				Provider: "google", ProviderAccountID: uuid.NewString(), AccessToken: &token,
+			})
+			if err != nil {
+				t.Fatalf("recipient account: %v", err)
+			}
+			t.Cleanup(func() {
+				_, _ = sc.pool.Exec(context.Background(), "DELETE FROM sync_accounts WHERE id = $1", account.ID)
+			})
+			otherAccount, err := sc.accounts.Create(recipientCtx, &contactsync.Account{
+				Provider: "google", ProviderAccountID: uuid.NewString(), AccessToken: &token,
+			})
+			if err != nil {
+				t.Fatalf("second recipient account: %v", err)
+			}
+			t.Cleanup(func() {
+				_, _ = sc.pool.Exec(context.Background(), "DELETE FROM sync_accounts WHERE id = $1", otherAccount.ID)
+			})
+			if err := sc.links.Upsert(recipientCtx, &contactsync.RecordLink{SyncAccountID: otherAccount.ID, PersonID: local.ID, RemoteID: "people/other"}); err != nil {
+				t.Fatalf("second recipient link: %v", err)
+			}
+
+			server := newFakeGoogleServer()
+			t.Cleanup(server.Close)
+			adapter := &Adapter{
+				cfg: Config{PeopleBaseURL: server.URL}, http: http.DefaultClient,
+				accounts: sc.accounts, people: sc.people, links: sc.links, logger: slog.Default(),
+			}
+			if err := adapter.Sync(recipientCtx, *account, contactsync.Job{}); err != nil {
+				t.Fatalf("initial recipient sync: %v", err)
+			}
+			account, err = sc.accounts.GetByID(recipientCtx, account.ID)
+			if err != nil {
+				t.Fatalf("reload recipient account: %v", err)
+			}
+			recipientLink, err := sc.links.Get(recipientCtx, account.ID, local.ID)
+			if err != nil {
+				t.Fatalf("recipient link: %v", err)
+			}
+			server.delete(recipientLink.RemoteID, time.Now().Add(tc.deletedAt))
+
+			if tc.fullSync {
+				server.mu.Lock()
+				delete(server.contacts, recipientLink.RemoteID)
+				server.mu.Unlock()
+				account.SyncCursor = ""
+			}
+			adapter.cfg.DryRun = tc.dryRun
+			if tc.expired {
+				expired := false
+				proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if !expired && r.URL.Path == "/people/me/connections" && r.URL.Query().Get("syncToken") != "" {
+						expired = true
+						http.Error(w, "expired sync token", http.StatusGone)
+						return
+					}
+					server.handle(w, r)
+				}))
+				t.Cleanup(proxy.Close)
+				adapter.cfg.PeopleBaseURL = proxy.URL
+			}
+			if tc.failOnce {
+				adapter.people = &failingLeaveShareService{personService: sc.people, err: errors.New("temporary database failure")}
+				if err := adapter.Sync(recipientCtx, *account, contactsync.Job{}); !errors.Is(err, errLeaveShare) {
+					t.Fatalf("failed unshare should fail sync: %v", err)
+				}
+				refreshed, err := sc.accounts.GetByID(recipientCtx, account.ID)
+				if err != nil || refreshed.SyncCursor != account.SyncCursor {
+					t.Fatalf("failed unshare advanced cursor: account=%+v err=%v", refreshed, err)
+				}
+				if refreshed.Status != "connected" {
+					t.Fatalf("failed unshare will not be retried: status=%q", refreshed.Status)
+				}
+				if _, err := sc.people.Get(recipientCtx, local.ID); err != nil {
+					t.Fatalf("failed unshare removed access: %v", err)
+				}
+				account = refreshed
+				adapter.people = sc.people
+			}
+			if err := adapter.Sync(recipientCtx, *account, contactsync.Job{}); err != nil {
+				t.Fatalf("sync deletion: %v", err)
+			}
+			if _, err := sc.people.Get(recipientCtx, local.ID); !errors.Is(err, person.ErrNotFound) {
+				t.Fatalf("recipient still has access: %v", err)
+			}
+			if _, err := sc.people.Get(authn.WithUserID(context.Background(), otherRecipientID), local.ID); err != nil {
+				t.Fatalf("other recipient lost access: %v", err)
+			}
+			ownerAfter, err := sc.people.Get(sc.ctx, local.ID)
+			if err != nil || ownerAfter.UpdatedAt != ownerBefore.UpdatedAt || ownerAfter.DeletedAt != nil {
+				t.Fatalf("owner contact changed: %+v err=%v", ownerAfter, err)
+			}
+			ownerRemoteAfter, ok := sc.server.get(ownerLink.RemoteID)
+			if !ok || ownerRemoteAfter.Metadata.Deleted || ownerRemoteAfter.ETag != ownerRemote.ETag {
+				t.Fatalf("owner Google contact changed: %+v", ownerRemoteAfter)
+			}
+			for _, id := range []uuid.UUID{account.ID, otherAccount.ID} {
+				if _, err := sc.links.Get(recipientCtx, id, local.ID); !errors.Is(err, contactsync.ErrLinkNotFound) {
+					t.Fatalf("recipient link %s retained: %v", id, err)
+				}
+			}
+			linked, err := sc.accounts.ListLinkedToPerson(sc.ctx, local.ID)
+			if err != nil || len(linked) != 1 || linked[0].ID != sc.account.ID {
+				t.Fatalf("unexpected linked accounts after unshare: %+v err=%v", linked, err)
+			}
+			if err := adapter.syncLocalJob(recipientCtx, account.ID, contactsync.AuthSession{AccessToken: token}, contactsync.Job{
+				PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: local.Snapshot(local.OwnerID),
+			}); err != nil {
+				t.Fatalf("stale recipient job: %v", err)
+			}
+			if got := server.all(); len(got) != 0 {
+				t.Fatalf("stale job recreated recipient contact: %+v", got)
+			}
+		})
+	}
+}
+
 // --- Scenario 6: delete contact in Contacts ---
 
 func TestScenario_DeleteInContacts(t *testing.T) {
@@ -1106,7 +1290,7 @@ func TestPullRemoteRefreshesExpiringTokenMidRun(t *testing.T) {
 		t.Fatalf("sessionFromAccount: %v", err)
 	}
 
-	if _, _, err := sc.adapter.pullRemote(sc.ctx, &sc.account, session, ""); err != nil {
+	if _, _, _, err := sc.adapter.pullRemote(sc.ctx, &sc.account, session, ""); err != nil {
 		t.Fatalf("pullRemote: %v", err)
 	}
 

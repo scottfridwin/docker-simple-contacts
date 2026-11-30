@@ -190,6 +190,12 @@ plus tombstone means `person.ErrNotFound`/no-op path in `mergeRemoteRecord`
 once genuinely gone, or the "local already gone, tombstone too" branch when
 `Get` returns not-found and the tombstone is also true).
 
+**Shared contact:** When the Google account belongs to a share recipient,
+deletion removes that recipient's share and sync links instead, regardless of
+the timestamp comparison. The owner, other shares, and the owner's Google copy
+remain unchanged. A full pull also recognizes a linked shared contact that
+Google confirms is deleted or missing. A failed unshare is retried.
+
 ## 6. Delete contact in Contacts
 
 **Setup:** An already-linked contact. Delete it in the app (soft-delete).

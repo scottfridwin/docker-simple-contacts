@@ -243,7 +243,12 @@ appears merged into their own list with a "Shared by ..." badge, and is
 included in their own Google sync export. Deleting, restoring, managing
 relationships, and managing shares on that Person remain owner-only actions.
 A recipient can remove their own access at any time without the owner's
-involvement. A single contact can be shared with at most 50 accounts, and can
+involvement. Deleting a shared contact in a recipient's connected Google
+account also removes their share on the next sync, without
+deleting the owner's contact or Google copy. The recipient's sync links are
+removed; copies in any other connected Google accounts are not deleted.
+A later import of one of those copies can create a separate contact.
+A single contact can be shared with at most 50 accounts, and can
 have at most 50 relationships recorded from its own perspective. Manage
 shares via `GET/POST /persons/{id}/shares`, `DELETE
 /persons/{id}/shares/{shareId}` (owner-only), and
