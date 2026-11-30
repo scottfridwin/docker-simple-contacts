@@ -470,6 +470,17 @@ relationships need to be supported, we can add more as the app evolves").
   Revocation cannot recall data already copied outside the application.
 - Google stores a relationship as a name rather than a local contact ID.
   Import preserves cross-owner links and avoids re-adding a matching name.
+  When a linked contact is renamed, its former names are retained for that
+  relationship and related contacts are queued for export. A matching former
+  name is treated as stale even if another contact now has that name; the
+  existing link is preferred. Google omitting a renamed link does not remove it:
+  remove the relationship in Contacts instead. Deleted renamed links retain
+  name tombstones to prevent stale Google data from recreating them; explicitly
+  recreating the link restores its history. Tombstones can also suppress an
+  unrelated Google relation with the same type and name.
+  History starts when this migration is installed; earlier renames cannot be
+  reconstructed automatically. Deleting a contact also removes its history
+  and tombstones.
   Existing name-only relationships may need manual removal when creating a
   link; Google-side copies are not a durable identifier for the local link.
   Existing sync retry and hard-deletion propagation limitations still apply.

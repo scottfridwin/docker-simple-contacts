@@ -468,6 +468,95 @@ func TestCrossOwnerRelationships(t *testing.T) {
 	}
 }
 
+func TestConflictingUpdateWithSingleConnection(t *testing.T) {
+	base := newTestPool(t)
+	config := base.Config().Copy()
+	config.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	repo := NewRepository(pool)
+	created, err := repo.Create(ctx, &Person{FirstName: "Single", DisplayName: "Single", CustomFields: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = pool.Exec(context.Background(), `DELETE FROM persons WHERE id=$1`, created.ID) }()
+	stale := *created
+	expected := created.UpdatedAt
+	stale.ExpectedUpdatedAt = &expected
+	created.FirstName = "Updated"
+	if _, err := repo.Update(ctx, created.ID, created); err != nil {
+		t.Fatal(err)
+	}
+	_, err = repo.Update(ctx, created.ID, &stale)
+	var conflict *ConflictError
+	if !errors.As(err, &conflict) || conflict.Current == nil || conflict.Current.FirstName != "Updated" {
+		t.Fatalf("single-connection conflict = %v", err)
+	}
+}
+
+func TestRelationshipReconcileWaitsForConcurrentRename(t *testing.T) {
+	pool := newTestPool(t)
+	repo := NewRepository(pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	owner := createTestUser(t, context.Background(), pool, "rename-lock-owner-"+uuid.NewString())
+	ownerCtx := authn.WithUserID(ctx, owner)
+	a, err := repo.Create(ownerCtx, &Person{FirstName: "Alex", DisplayName: "Alex", CustomFields: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := repo.Create(ownerCtx, &Person{FirstName: "Tom", DisplayName: "Tom", CustomFields: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DELETE FROM persons WHERE id IN ($1, $2)", a.ID, b.ID) })
+	rel, err := repo.CreateRelationship(ownerCtx, a.ID, RelationshipInput{Type: RelationSpouse, RelatedPersonID: &b.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(ctx, `SELECT id FROM persons WHERE id = $1 FOR UPDATE`, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	oldName := "Tom"
+	go func() {
+		result <- repo.ReplaceRelationships(ownerCtx, a.ID, []RelationshipInput{{
+			Type: RelationSpouse, RelatedPersonName: &oldName, ProviderName: oldName,
+		}})
+	}()
+	select {
+	case err := <-result:
+		t.Fatalf("reconciliation did not wait for rename: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := tx.Exec(ctx, `UPDATE persons SET first_name='Thomas', display_name='Thomas' WHERE id=$1`, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO relationship_name_history (relationship_id, person_id, name) VALUES ($1, $2, $3)`, rel.ID, b.ID, oldName); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("reconcile after rename: %v", err)
+	}
+	views, err := repo.ListRelationships(ownerCtx, a.ID)
+	if err != nil || len(views) != 1 || views[0].ID != rel.ID || views[0].RelatedPersonName != "Thomas" {
+		t.Fatalf("relationship after concurrent rename: %+v %v", views, err)
+	}
+}
+
 // TestRepositoryRelationshipCap guards the unbounded-growth fix: once a
 // Person has MaxRelationshipsPerPerson relationships recorded from its own
 // perspective, one more must be rejected.

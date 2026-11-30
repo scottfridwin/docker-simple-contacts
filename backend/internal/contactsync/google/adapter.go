@@ -829,7 +829,7 @@ func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID
 	incoming, err := a.people.ListIncomingRelationships(ctx, personID)
 	if err != nil {
 		a.logger.Warn("failed to load incoming relationships for dedup", "person_id", personID, "error", err)
-		incoming = nil
+		return
 	}
 	inputs := make([]person.RelationshipInput, 0, len(raw))
 	for _, rel := range raw {
@@ -851,9 +851,14 @@ func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID
 		if alreadyLinked {
 			continue
 		}
-		in := person.RelationshipInput{Type: relType}
+		in := person.RelationshipInput{Type: relType, ProviderName: name}
 		var relatedID *uuid.UUID
-		if matches, err := a.people.FindByDisplayName(ctx, name); err == nil && len(matches) == 1 && matches[0].ID != personID {
+		matches, err := a.people.FindByDisplayName(ctx, name)
+		if err != nil {
+			a.logger.Warn("failed to resolve relationship name", "person_id", personID, "error", err)
+			return
+		}
+		if len(matches) == 1 && matches[0].ID != personID {
 			id := matches[0].ID
 			relatedID = &id
 			in.RelatedPersonID = &id

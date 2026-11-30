@@ -1,0 +1,2 @@
+DROP TABLE relationship_name_tombstones;
+DROP TABLE relationship_name_history;
