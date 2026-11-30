@@ -3,6 +3,7 @@ package contactsync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -53,12 +54,15 @@ func (f *fakeAccountStore) ListSharedWithAccountsForPerson(context.Context, uuid
 }
 
 type fakeQueue struct {
-	jobs    []Job
-	done    []uuid.UUID
-	failed  map[uuid.UUID]string
-	listErr error
-	doneErr error
-	failErr error
+	jobs       []Job
+	done       []uuid.UUID
+	failed     map[uuid.UUID]string
+	deferred   []uuid.UUID
+	deliveries map[uuid.UUID]map[uuid.UUID]bool
+	listErr    error
+	doneErr    error
+	failErr    error
+	deliverErr error
 }
 
 func (f *fakeQueue) ListPending(context.Context, int) ([]Job, error) {
@@ -84,6 +88,33 @@ func (f *fakeQueue) MarkFailed(_ context.Context, id uuid.UUID, reason string) e
 		f.failed = make(map[uuid.UUID]string)
 	}
 	f.failed[id] = reason
+	return nil
+}
+
+func (f *fakeQueue) Defer(_ context.Context, id uuid.UUID) error {
+	f.deferred = append(f.deferred, id)
+	return nil
+}
+
+func (f *fakeQueue) DeliveredAccounts(_ context.Context, id uuid.UUID) (map[uuid.UUID]bool, error) {
+	out := make(map[uuid.UUID]bool)
+	for accountID, delivered := range f.deliveries[id] {
+		out[accountID] = delivered
+	}
+	return out, nil
+}
+
+func (f *fakeQueue) MarkDelivered(_ context.Context, id, accountID uuid.UUID) error {
+	if f.deliverErr != nil {
+		return f.deliverErr
+	}
+	if f.deliveries == nil {
+		f.deliveries = make(map[uuid.UUID]map[uuid.UUID]bool)
+	}
+	if f.deliveries[id] == nil {
+		f.deliveries[id] = make(map[uuid.UUID]bool)
+	}
+	f.deliveries[id][accountID] = true
 	return nil
 }
 
@@ -245,6 +276,75 @@ func TestRunnerRunOnceMarksFailures(t *testing.T) {
 	q := runner.jobs.(*fakeQueue)
 	if got := q.failed[job.ID]; !strings.Contains(got, "adapter failed") {
 		t.Fatalf("failed reason = %q, want it to contain adapter failed", got)
+	}
+}
+
+func TestRunnerDefersBusyAccountAndPreservesDeliveries(t *testing.T) {
+	accountA := Account{ID: uuid.New(), Provider: "google"}
+	accountB := Account{ID: uuid.New(), Provider: "google"}
+	job := Job{ID: uuid.New(), PersonID: uuid.New(), Status: JobStatusPending}
+	queue := &fakeQueue{jobs: []Job{job}}
+	proc := &fakeProcessor{failFor: map[uuid.UUID]error{accountB.ID: fmt.Errorf("busy: %w", ErrSyncInProgress)}}
+	runner := NewRunner(&fakeAccountStore{accounts: []Account{accountA, accountB}}, queue, proc, nil)
+
+	count, err := runner.RunOnce(context.Background())
+	if err != nil || count != 0 || len(queue.deferred) != 1 || len(queue.failed) != 0 || len(queue.done) != 0 {
+		t.Fatalf("busy run: count=%d err=%v deferred=%v failed=%v done=%v", count, err, queue.deferred, queue.failed, queue.done)
+	}
+	if !queue.deliveries[job.ID][accountA.ID] || queue.deliveries[job.ID][accountB.ID] {
+		t.Fatalf("deliveries after defer = %v", queue.deliveries[job.ID])
+	}
+	proc.failFor = nil
+	count, err = runner.RunOnce(context.Background())
+	if err != nil || count != 1 || len(queue.done) != 1 || proc.calls != 3 {
+		t.Fatalf("retry: count=%d err=%v done=%v calls=%d", count, err, queue.done, proc.calls)
+	}
+	if !queue.deliveries[job.ID][accountB.ID] {
+		t.Fatal("busy account was not delivered on retry")
+	}
+}
+
+func TestRunnerCountsRealFailureAlongsideBusyAccount(t *testing.T) {
+	accountA := Account{ID: uuid.New(), Provider: "google"}
+	accountB := Account{ID: uuid.New(), Provider: "google"}
+	job := Job{ID: uuid.New(), PersonID: uuid.New()}
+	queue := &fakeQueue{jobs: []Job{job}}
+	proc := &fakeProcessor{failFor: map[uuid.UUID]error{
+		accountA.ID: ErrSyncInProgress,
+		accountB.ID: errors.New("provider failure"),
+	}}
+	runner := NewRunner(&fakeAccountStore{accounts: []Account{accountA, accountB}}, queue, proc, nil)
+	if _, err := runner.RunOnce(context.Background()); err == nil {
+		t.Fatal("expected provider failure")
+	}
+	if !strings.Contains(queue.failed[job.ID], "provider failure") || len(queue.deferred) != 0 {
+		t.Fatalf("failed=%v deferred=%v", queue.failed, queue.deferred)
+	}
+}
+
+func TestRunnerContinuesAfterDeferredJob(t *testing.T) {
+	account := Account{ID: uuid.New(), Provider: "google"}
+	busy := Job{ID: uuid.New(), PersonID: uuid.New()}
+	ready := Job{ID: uuid.New(), PersonID: uuid.New()}
+	queue := &fakeQueue{jobs: []Job{busy, ready}}
+	proc := &fakeProcessor{failForJob: map[uuid.UUID]error{busy.ID: ErrSyncInProgress}}
+	runner := NewRunner(&fakeAccountStore{accounts: []Account{account}}, queue, proc, nil)
+	count, err := runner.RunOnce(context.Background())
+	if err != nil || count != 1 || len(queue.deferred) != 1 || queue.deferred[0] != busy.ID || len(queue.done) != 1 || queue.done[0] != ready.ID {
+		t.Fatalf("count=%d err=%v deferred=%v done=%v", count, err, queue.deferred, queue.done)
+	}
+}
+
+func TestRunnerReportsDeliveryPersistenceFailure(t *testing.T) {
+	account := Account{ID: uuid.New(), Provider: "google"}
+	job := Job{ID: uuid.New(), PersonID: uuid.New()}
+	queue := &fakeQueue{jobs: []Job{job}, deliverErr: errors.New("database failure")}
+	runner := NewRunner(&fakeAccountStore{accounts: []Account{account}}, queue, &fakeProcessor{}, nil)
+	if _, err := runner.RunOnce(context.Background()); err == nil {
+		t.Fatal("expected delivery persistence failure")
+	}
+	if !strings.Contains(queue.failed[job.ID], "database failure") || len(queue.done) != 0 {
+		t.Fatalf("failed=%v done=%v", queue.failed, queue.done)
 	}
 }
 

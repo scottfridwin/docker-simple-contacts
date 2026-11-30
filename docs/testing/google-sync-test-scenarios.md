@@ -396,17 +396,12 @@ Google) or should instead respect the local delete and skip re-creating it.
 
 14. **Deleting a Person locally with 2 accounts connected.** Confirmed from
     `Runner.runJob`: a single sync `Job` row is fanned out to *every*
-    connected account owned by that user in one pass (not one job per
-    account), so a delete should call `DeleteRecord` against both accounts'
-    linked remote contacts within the same tick. Note the failure mode this
-    implies: if account A's `DeleteRecord` call errors, the loop returns
-    immediately and account B is **not** processed in that attempt, and the
-    job is marked failed (retried later) rather than partially completed -
-    confirm a subsequent retry re-runs against *both* accounts again
-    (including the one that already succeeded) without erroring on an
-    already-deleted remote contact (should be a safe no-op given
-    `DeleteRecord`'s blank/empty-id guard, but the "already deleted, delete
-    again" case specifically is worth a live check).
+    eligible account in one pass. A failure on one account does not prevent
+    attempting the others. Successful account deliveries are recorded, so
+    a retry skips them. If an account is already syncing, the job is deferred
+    without spending a failure attempt; real failures still use the normal
+    retry limit. Verify that a failed delivery-state write is reported, since
+    it can cause an already-applied provider operation to be repeated.
 
 15. **Disconnecting one account.** `DELETE /api/v1/sync-accounts/{id}`
     cascade-deletes that account's `sync_record_links` rows. Confirm this

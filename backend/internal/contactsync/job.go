@@ -1,6 +1,7 @@
 package contactsync
 
 import (
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -8,10 +9,14 @@ import (
 
 // JobStatus values track the lifecycle of a sync job.
 const (
-	JobStatusPending = "pending"
-	JobStatusFailed  = "failed"
-	JobStatusDone    = "done"
+	JobStatusPending  = "pending"
+	JobStatusDeferred = "deferred"
+	JobStatusFailed   = "failed"
+	JobStatusDone     = "done"
 )
+
+// ErrSyncInProgress means an account is temporarily occupied by another sync.
+var ErrSyncInProgress = errors.New("sync already in progress for this account")
 
 // MaxJobAttempts caps automatic retries for a failed sync job. Once a job
 // has failed this many times it is left in "failed" status permanently (a

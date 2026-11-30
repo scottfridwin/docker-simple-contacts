@@ -96,9 +96,8 @@ func (r *JobRepository) ListByOwner(ctx context.Context, limit int) ([]Job, erro
 	return jobs, nil
 }
 
-// ListPending returns jobs ready to (re)process: every pending job, plus any
-// failed job that hasn't exhausted MaxJobAttempts and whose exponential
-// backoff window (2^attempts minutes since its last attempt) has elapsed.
+// ListPending returns pending jobs, deferred jobs after a short delay, and
+// failed jobs whose retry backoff has elapsed and attempts are not exhausted.
 // Without this, a single transient failure (a network blip, a brief Google
 // API error) would permanently strand that job in "failed" with no retry.
 func (r *JobRepository) ListPending(ctx context.Context, limit int) ([]Job, error) {
@@ -108,10 +107,11 @@ func (r *JobRepository) ListPending(ctx context.Context, limit int) ([]Job, erro
 	q := `
 		SELECT id, owner_id, person_id, kind, snapshot, status, attempts, last_error, processed_at, created_at, updated_at, origin_account_id
 		FROM sync_jobs
-		WHERE (status = $1 OR (status = $2 AND attempts < $3 AND updated_at <= now() - (power(2, attempts) * interval '1 minute')))`
-	args := []any{JobStatusPending, JobStatusFailed, MaxJobAttempts}
+		WHERE (status = $1 OR (status = $2 AND attempts < $3 AND updated_at <= now() - (power(2, attempts) * interval '1 minute'))
+		       OR (status = $4 AND updated_at <= now() - interval '30 seconds'))`
+	args := []any{JobStatusPending, JobStatusFailed, MaxJobAttempts, JobStatusDeferred}
 	if ownerID, ok := authn.UserID(ctx); ok {
-		q += ` AND owner_id = $4`
+		q += ` AND owner_id = $5`
 		args = append(args, ownerID)
 	}
 	q += ` ORDER BY created_at ASC, id ASC LIMIT ` + strconv.Itoa(limit)
@@ -155,10 +155,10 @@ func (r *JobRepository) Delete(ctx context.Context, id uuid.UUID) error {
 
 // CountPendingForPerson counts pending jobs for one record.
 func (r *JobRepository) CountPendingForPerson(ctx context.Context, ownerID *uuid.UUID, personID uuid.UUID) (int64, error) {
-	q := `SELECT COUNT(*) FROM sync_jobs WHERE person_id = $1 AND status = $2`
-	args := []any{personID, JobStatusPending}
+	q := `SELECT COUNT(*) FROM sync_jobs WHERE person_id = $1 AND status IN ($2, $3)`
+	args := []any{personID, JobStatusPending, JobStatusDeferred}
 	if ownerID != nil {
-		q += ` AND owner_id = $3`
+		q += ` AND owner_id = $4`
 		args = append(args, *ownerID)
 	}
 	var count int64
@@ -176,6 +176,54 @@ func (r *JobRepository) MarkDone(ctx context.Context, id uuid.UUID) error {
 // MarkFailed records a failed sync job attempt.
 func (r *JobRepository) MarkFailed(ctx context.Context, id uuid.UUID, reason string) error {
 	return r.updateStatus(ctx, id, JobStatusFailed, &reason, false)
+}
+
+// Defer delays a busy-account job without consuming a failure attempt.
+func (r *JobRepository) Defer(ctx context.Context, id uuid.UUID) error {
+	q := `UPDATE sync_jobs SET status = $2, updated_at = now() WHERE id = $1`
+	args := []any{id, JobStatusDeferred}
+	if ownerID, ok := authn.UserID(ctx); ok {
+		q += ` AND owner_id = $3`
+		args = append(args, ownerID)
+	}
+	tag, err := r.pool.Exec(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("deferring sync job: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeliveredAccounts returns accounts already processed for this job.
+func (r *JobRepository) DeliveredAccounts(ctx context.Context, id uuid.UUID) (map[uuid.UUID]bool, error) {
+	rows, err := r.pool.Query(ctx, `SELECT sync_account_id FROM sync_job_deliveries WHERE job_id = $1`, id)
+	if err != nil {
+		return nil, fmt.Errorf("listing sync job deliveries: %w", err)
+	}
+	defer rows.Close()
+	delivered := make(map[uuid.UUID]bool)
+	for rows.Next() {
+		var accountID uuid.UUID
+		if err := rows.Scan(&accountID); err != nil {
+			return nil, fmt.Errorf("scanning sync job delivery: %w", err)
+		}
+		delivered[accountID] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reading sync job deliveries: %w", err)
+	}
+	return delivered, nil
+}
+
+// MarkDelivered persists one successful account delivery for future retries.
+func (r *JobRepository) MarkDelivered(ctx context.Context, jobID, accountID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `INSERT INTO sync_job_deliveries (job_id, sync_account_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, jobID, accountID)
+	if err != nil {
+		return fmt.Errorf("recording sync job delivery: %w", err)
+	}
+	return nil
 }
 
 func (r *JobRepository) updateStatus(ctx context.Context, id uuid.UUID, status string, reason *string, processed bool) error {
