@@ -254,7 +254,8 @@ docs/design/            authoritative design documents
   (every sync account owned by anyone the Person is currently shared
   with), so editing a shared Person pushes the change - and, the first
   time, creates the link - on the recipient's own connected accounts too,
-  not just the owner's.
+  not just the owner's. Revoking a share removes the recipient's sync links,
+  not their Google copies.
 - `POST /sync-accounts/{id}/sync` ("Sync now") is a manual full-resync
   override, not an incremental nudge: the handler clears the account's
   `SyncCursor` before calling `Adapter.Sync`, so it re-pulls every remote

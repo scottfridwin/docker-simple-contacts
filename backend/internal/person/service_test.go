@@ -1010,6 +1010,9 @@ func TestServiceRelationshipSymmetricTypesInvertToSameType(t *testing.T) {
 func TestServiceReplaceRelationshipsAndFindByDisplayName(t *testing.T) {
 	svc := NewService(newMemStore())
 	ctx := context.Background()
+	if err := svc.ReplaceRelationships(ctx, uuid.New(), nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("replacing relationships for a missing person: %v", err)
+	}
 	a, _, _ := svc.Create(ctx, CreateInput{FirstName: "A", LastName: "One"})
 	b, _, _ := svc.Create(ctx, CreateInput{FirstName: "B", LastName: "Two"})
 

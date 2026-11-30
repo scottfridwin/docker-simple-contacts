@@ -326,6 +326,7 @@ paths:
         schema: { type: string, format: uuid }
     delete:
       summary: Revoke a share (owner-only)
+      description: Removes the recipient's sync links without deleting the recipient's existing Google contacts.
       operationId: deleteShare
       responses:
         '204': { description: Deleted }
