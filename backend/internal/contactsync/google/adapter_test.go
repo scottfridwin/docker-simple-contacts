@@ -570,6 +570,11 @@ func (s *stubPersonService) Delete(context.Context, uuid.UUID) error {
 	return nil
 }
 
+func (s *stubPersonService) LeaveShare(context.Context, uuid.UUID) error {
+	s.t.Fatal("unexpected LeaveShare call")
+	return nil
+}
+
 func (s *stubPersonService) List(context.Context, person.ListParams) ([]person.Person, int, error) {
 	s.t.Fatal("unexpected List call")
 	return nil, 0, nil
@@ -834,6 +839,7 @@ func TestMarkAccountFailedOnlyReconnectsOnAuthFailures(t *testing.T) {
 		{"unauthorized", &apiError{Status: 401, Body: "invalid credentials"}, "reconnect_required"},
 		{"missing token", &reauthRequiredError{errors.New("sync account is missing google access token")}, "reconnect_required"},
 		{"refresh failed", &reauthRequiredError{errors.New("google oauth refresh failed: invalid_grant")}, "reconnect_required"},
+		{"unshare failure is retried", fmt.Errorf("%w: database unavailable", errLeaveShare), "connected"},
 	}
 
 	for _, tc := range cases {

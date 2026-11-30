@@ -24,6 +24,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 
+	"github.com/scottfridlund/contacts/backend/internal/authn"
 	"github.com/scottfridlund/contacts/backend/internal/contactsync"
 	"github.com/scottfridlund/contacts/backend/internal/person"
 )
@@ -79,6 +80,7 @@ type personService interface {
 	Create(context.Context, person.CreateInput) (*person.Person, person.ValidationErrors, error)
 	Update(context.Context, uuid.UUID, person.UpdateInput) (*person.Person, person.ValidationErrors, error)
 	Delete(context.Context, uuid.UUID) error
+	LeaveShare(context.Context, uuid.UUID) error
 	List(context.Context, person.ListParams) ([]person.Person, int, error)
 	ListRelationships(context.Context, uuid.UUID) ([]person.RelationshipView, error)
 	ListIncomingRelationships(context.Context, uuid.UUID) ([]person.RelationshipView, error)
@@ -86,6 +88,8 @@ type personService interface {
 	FindByDisplayName(context.Context, string) ([]person.Person, error)
 	FindByExactName(context.Context, string, string) ([]person.Person, error)
 }
+
+var errLeaveShare = errors.New("leaving share after google deletion")
 
 type photoPersonService interface {
 	GetPhoto(context.Context, uuid.UUID) ([]byte, string, string, *time.Time, error)
@@ -504,8 +508,7 @@ func (a *Adapter) Sync(ctx context.Context, account contactsync.Account, job con
 		}
 	}
 
-	initialSync := strings.TrimSpace(account.SyncCursor) == ""
-	nextCursor, pulled, err := a.pullRemote(ctx, &account, session, account.SyncCursor)
+	nextCursor, pulled, fullPull, err := a.pullRemote(ctx, &account, session, account.SyncCursor)
 	// Persist whatever progress pullRemote made even on error, so a failed
 	// attempt doesn't force the next one to replay already-merged pages
 	// (see pullRemote's comments) - a plain assignment after an early
@@ -515,8 +518,11 @@ func (a *Adapter) Sync(ctx context.Context, account contactsync.Account, job con
 		return a.markAccountFailed(ctx, &account, err)
 	}
 
-	if initialSync {
+	if fullPull {
 		if err := a.exportLocal(ctx, &account, session); err != nil {
+			if errors.Is(err, errLeaveShare) {
+				account.SyncCursor = ""
+			}
 			return a.markAccountFailed(ctx, &account, err)
 		}
 	}
@@ -528,7 +534,7 @@ func (a *Adapter) Sync(ctx context.Context, account contactsync.Account, job con
 	if _, err := a.accounts.UpdateSyncState(ctx, &account); err != nil {
 		return fmt.Errorf("updating sync account state: %w", err)
 	}
-	a.logger.Info("google sync finished", "account_id", account.ID, "remote_records_seen", pulled, "initial_sync", initialSync)
+	a.logger.Info("google sync finished", "account_id", account.ID, "remote_records_seen", pulled, "initial_sync", fullPull)
 	return nil
 }
 
@@ -826,6 +832,13 @@ func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session
 	if job.Kind == contactsync.ChangeKindDeleted || job.Kind == contactsync.ChangeKindHardDeleted {
 		return a.DeleteRecord(ctx, session, remoteID)
 	}
+	if _, err := a.people.Get(ctx, job.PersonID); err != nil {
+		if errors.Is(err, person.ErrNotFound) {
+			a.logger.Info("skipping sync job for inaccessible person", "account_id", accountID, "person_id", job.PersonID)
+			return nil
+		}
+		return fmt.Errorf("checking access to person %s: %w", job.PersonID, err)
+	}
 	record := snapshotToRecord(job.Snapshot)
 	record.ExternalID = remoteID
 	record = a.attachRelationsForExport(ctx, job.Snapshot.ID, job.Snapshot.UpdatedAt, record)
@@ -838,10 +851,11 @@ func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session
 	return nil
 }
 
-func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, session contactsync.AuthSession, cursor string) (string, int, error) {
+func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, session contactsync.AuthSession, cursor string) (string, int, bool, error) {
 	accountID := account.ID
 	current := cursor
 	seen := 0
+	fullPull := strings.TrimSpace(cursor) == ""
 	var pending []pendingRelationship
 	for {
 		// A single Sync() run - especially a large pull slowed by repeated
@@ -853,7 +867,7 @@ func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, 
 		// 401 even though the account's credentials are actually fine.
 		refreshed, err := a.ensureSession(ctx, account, session)
 		if err != nil {
-			return current, seen, &reauthRequiredError{err}
+			return current, seen, fullPull, &reauthRequiredError{err}
 		}
 		session = refreshed
 		page, err := a.ListChanges(ctx, session, current)
@@ -862,6 +876,7 @@ func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, 
 			if errors.As(err, &apiErr) && apiErr.Status == http.StatusGone && current != "" {
 				a.logger.Info("google sync token expired, restarting full pull", "account_id", accountID)
 				current = ""
+				fullPull = true
 				continue
 			}
 			// Preserve progress already made through earlier pages in this
@@ -870,7 +885,7 @@ func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, 
 			// the next attempt, which can produce duplicate local contacts
 			// (findUnlinkedMatch won't reuse a record already linked to
 			// this same account, so a replay looks like a brand new one).
-			return current, seen, fmt.Errorf("listing google contact changes: %w", err)
+			return current, seen, fullPull, fmt.Errorf("listing google contact changes: %w", err)
 		}
 		a.logger.Info("google sync fetched remote page", "account_id", accountID, "records", len(page.Records), "has_more", page.HasMore)
 		seen += len(page.Records)
@@ -882,6 +897,9 @@ func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, 
 			// replays already-merged records and risks duplicating them
 			// (see the comment above).
 			if err := a.mergeRemoteRecord(ctx, accountID, session, remote, &pending); err != nil {
+				if errors.Is(err, errLeaveShare) {
+					return current, seen, fullPull, err
+				}
 				a.logger.Error("failed to merge remote record, skipping", "account_id", accountID, "external_id", remote.Record.ExternalID, "error", err)
 			}
 		}
@@ -896,13 +914,14 @@ func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, 
 	for _, p := range pending {
 		a.reconcileRelationships(ctx, p.PersonID, p.Fields)
 	}
-	return current, seen, nil
+	return current, seen, fullPull, nil
 }
 
 func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account, session contactsync.AuthSession) error {
 	accountID := account.ID
 	page := 1
 	exported := 0
+	var deletedShared []uuid.UUID
 	for {
 		// See the matching comment in pullRemote: a large export can run
 		// long enough for the access token to expire mid-run, so refresh
@@ -919,10 +938,32 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 		}
 		for i := range rows {
 			remoteID := a.remoteIDFor(ctx, accountID, rows[i].ID)
+			isLinkedShare := remoteID != "" && sharedWithViewer(ctx, &rows[i])
+			if a.cfg.DryRun && isLinkedShare {
+				deleted, err := a.sharedRemoteDeleted(ctx, session, remoteID)
+				if err != nil {
+					return err
+				}
+				if deleted {
+					deletedShared = append(deletedShared, rows[i].ID)
+					continue
+				}
+			}
 			record := a.attachRelationsForExport(ctx, rows[i].ID, rows[i].UpdatedAt, personToRecord(rows[i], remoteID))
 			record = a.attachPhotoForExport(ctx, rows[i].ID, record)
 			providerRecord, upsertErr := a.UpsertRecord(ctx, session, record)
 			if upsertErr != nil {
+				var apiErr *apiError
+				if isLinkedShare && errors.As(upsertErr, &apiErr) && apiErr.Status == http.StatusNotFound {
+					deleted, err := a.sharedRemoteDeleted(ctx, session, remoteID)
+					if err != nil {
+						return err
+					}
+					if deleted {
+						deletedShared = append(deletedShared, rows[i].ID)
+						continue
+					}
+				}
 				// One contact failing to push (a transient error outliving
 				// a.do's own retries, etc.) must not abort exporting every
 				// other contact in this account - see the matching comment
@@ -938,8 +979,26 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 		}
 		page++
 	}
+	// Removing shares during pagination would shift the remaining result pages.
+	for _, personID := range deletedShared {
+		if err := a.people.LeaveShare(ctx, personID); err != nil {
+			return fmt.Errorf("%w for person %s: %w", errLeaveShare, personID, err)
+		}
+	}
 	a.logger.Info("google sync exported local contacts", "account_id", accountID, "count", exported)
 	return nil
+}
+
+func (a *Adapter) sharedRemoteDeleted(ctx context.Context, session contactsync.AuthSession, remoteID string) (bool, error) {
+	remote, err := a.getContact(ctx, session.AccessToken, remoteID)
+	if err != nil {
+		var apiErr *apiError
+		if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+			return true, nil
+		}
+		return false, fmt.Errorf("%w: checking google contact %s: %w", errLeaveShare, remoteID, err)
+	}
+	return remote.Metadata.Deleted, nil
 }
 
 // findUnlinkedMatch looks for exactly one existing local Person with the
@@ -1069,10 +1128,21 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 	return a.reconcileExisting(ctx, accountID, session, local, remoteModel, remote, pending)
 }
 
+func sharedWithViewer(ctx context.Context, local *person.Person) bool {
+	viewerID, ok := authn.UserID(ctx)
+	return ok && local.OwnerID != nil && *local.OwnerID != viewerID
+}
+
 // reconcileExisting reconciles a remote record against a Person already
 // known to exist locally, whether found via its contacts_local_id tag or
 // (for a contact never linked before) an exact first+last name match.
 func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, session contactsync.AuthSession, local *person.Person, remoteModel person.CreateInput, remote contactsync.ProviderRecord, pending *[]pendingRelationship) error {
+	if sharedWithViewer(ctx, local) && remote.Record.Tombstone.Deleted {
+		if err := a.people.LeaveShare(ctx, local.ID); err != nil {
+			return fmt.Errorf("%w for person %s: %w", errLeaveShare, local.ID, err)
+		}
+		return nil
+	}
 	// The remote record's own resource name is now confirmed for this
 	// (account, person) pair regardless of which branch below runs, so record
 	// it opportunistically. This also self-heals the link table for contacts
@@ -1249,6 +1319,8 @@ func (a *Adapter) markAccountFailed(ctx context.Context, account *contactsync.Ac
 		account.Status = "reconnect_required"
 	case errors.As(syncErr, &apiErr) && apiErr.Status == http.StatusUnauthorized:
 		account.Status = "reconnect_required"
+	case errors.Is(syncErr, errLeaveShare):
+		account.Status = "connected"
 	}
 	a.logger.Error("google sync failed", "account_id", account.ID, "provider_account_id", account.ProviderAccountID, "status", account.Status, "error", syncErr)
 	_, _ = a.accounts.UpdateSyncState(ctx, account)

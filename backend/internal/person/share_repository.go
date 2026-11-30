@@ -144,7 +144,14 @@ func (r *Repository) DeleteShareByRecipient(ctx context.Context, personID uuid.U
 	if !ok {
 		return ErrNotFound
 	}
-	tag, err := r.pool.Exec(ctx, `DELETE FROM person_shares WHERE person_id = $1 AND shared_with_user_id = $2`, personID, recipientID)
+	tag, err := r.pool.Exec(ctx, `
+		WITH removed_links AS (
+			DELETE FROM sync_record_links l
+			USING sync_accounts a
+			WHERE l.person_id = $1 AND l.sync_account_id = a.id AND a.owner_id = $2
+			  AND EXISTS (SELECT 1 FROM person_shares WHERE person_id = $1 AND shared_with_user_id = $2)
+		)
+		DELETE FROM person_shares WHERE person_id = $1 AND shared_with_user_id = $2`, personID, recipientID)
 	if err != nil {
 		return fmt.Errorf("deleting share: %w", err)
 	}
