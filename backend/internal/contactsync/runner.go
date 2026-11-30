@@ -23,7 +23,12 @@ type jobQueue interface {
 	ListPending(context.Context, int) ([]Job, error)
 	MarkDone(context.Context, uuid.UUID) error
 	MarkFailed(context.Context, uuid.UUID, string) error
+	Defer(context.Context, uuid.UUID) error
+	DeliveredAccounts(context.Context, uuid.UUID) (map[uuid.UUID]bool, error)
+	MarkDelivered(context.Context, uuid.UUID, uuid.UUID) error
 }
+
+var errJobDeferred = errors.New("sync job deferred")
 
 // Processor applies one queued job to one connected sync account.
 type Processor interface {
@@ -63,6 +68,9 @@ func (r *Runner) RunOnce(ctx context.Context) (int, error) {
 	var errs []error
 	for _, job := range jobs {
 		if err := r.runJob(ctx, job); err != nil {
+			if errors.Is(err, errJobDeferred) {
+				continue
+			}
 			r.logger.Error("processing sync job failed", "job_id", job.ID, "error", err)
 			errs = append(errs, err)
 			continue
@@ -195,12 +203,20 @@ func (r *Runner) runJob(ctx context.Context, job Job) error {
 		}
 		return nil
 	}
+	delivered, err := r.jobs.DeliveredAccounts(ownerCtx, job.ID)
+	if err != nil {
+		return fmt.Errorf("loading completed deliveries for job %s: %w", job.ID, err)
+	}
 	// Every account in the fan-out gets a chance regardless of an earlier
 	// one failing - this used to return on the first failing account,
 	// silently skipping every account listed after it (including other
 	// share recipients who had nothing to do with the failure).
 	var errs []error
+	deferred := false
 	for _, account := range accounts {
+		if delivered[account.ID] {
+			continue
+		}
 		// Each account must be processed under its own owner's context (not
 		// necessarily the triggering job's owner), so owner-scoped lookups
 		// inside the provider adapter resolve against the right account.
@@ -209,7 +225,15 @@ func (r *Runner) runJob(ctx context.Context, job Job) error {
 			acctCtx = authn.WithUserID(ctx, *account.OwnerID)
 		}
 		if err := r.safeProcess(acctCtx, account, job); err != nil {
+			if errors.Is(err, ErrSyncInProgress) {
+				deferred = true
+				continue
+			}
 			errs = append(errs, fmt.Errorf("provider %s (account %s): %w", account.Provider, account.ID, err))
+			continue
+		}
+		if err := r.jobs.MarkDelivered(ownerCtx, job.ID, account.ID); err != nil {
+			errs = append(errs, fmt.Errorf("recording delivery for account %s: %w", account.ID, err))
 		}
 	}
 	if len(errs) > 0 {
@@ -218,6 +242,12 @@ func (r *Runner) runJob(ctx context.Context, job Job) error {
 			return fmt.Errorf("marking job %s failed: %w", job.ID, markErr)
 		}
 		return fmt.Errorf("processing job %s: %w", job.ID, combined)
+	}
+	if deferred {
+		if err := r.jobs.Defer(ownerCtx, job.ID); err != nil {
+			return fmt.Errorf("deferring job %s: %w", job.ID, err)
+		}
+		return errJobDeferred
 	}
 	if err := r.jobs.MarkDone(ownerCtx, job.ID); err != nil {
 		return fmt.Errorf("marking job %s done: %w", job.ID, err)

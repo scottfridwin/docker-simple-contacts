@@ -99,7 +99,9 @@ conflict.
   account). `Adapter.Sync` rejects a second concurrent call for the same
   account (in-process guard) so the periodic scheduler and the
   post-connect trigger can't both run a full pull for the same account at
-  once and duplicate contacts. `Adapter.do`'s 429 retry prefers a
+  once and duplicate contacts. Job-scoped calls that encounter a busy
+  account are deferred without spending failure attempts, and successful
+  account deliveries are recorded for retries. `Adapter.do`'s 429 retry prefers a
   `window_start_time`-derived wait (parsed from Google's per-minute
   "Critical read requests" quota error) over plain exponential backoff,
   since backoff alone caps well under a minute and can retry right back

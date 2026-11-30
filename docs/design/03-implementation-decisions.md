@@ -583,6 +583,11 @@ changes or genuine product/UX tradeoffs rather than pure bug fixes.
   up to a new `MaxJobAttempts` (5) cap; beyond that a job is left "failed"
   permanently (a dead letter, visible via `last_error`) rather than retried
   forever.
+- **Busy accounts defer jobs without consuming retries.** A concurrent
+  account sync defers its job for 30 seconds; actual failures retain the
+  existing retry limit. Successful account deliveries are recorded per job
+  so a later retry skips those accounts. A failed delivery-state write is
+  reported and can cause the operation to be retried.
 - **Recipients can now leave a share themselves.** New
   `DELETE /persons/{id}/shares/mine`, backed by
   `Repository.DeleteShareByRecipient` (matches on the caller's own

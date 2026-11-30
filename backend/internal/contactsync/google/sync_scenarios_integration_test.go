@@ -1073,6 +1073,23 @@ func TestScenario_DeleteInContacts(t *testing.T) {
 	}
 }
 
+func TestScenario_DelayedUpdateExportsCurrentLocalState(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Katherine", "Johnson")
+	oldJob := contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: local.Snapshot(nil)}
+	nickname := "Latest"
+	if _, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Nickname: &nickname, NicknameSet: true}); err != nil || validation.HasErrors() {
+		t.Fatalf("edit local contact: validation=%v err=%v", validation, err)
+	}
+	if err := sc.sync(oldJob); err != nil {
+		t.Fatalf("sync delayed update: %v", err)
+	}
+	remote, ok := sc.server.get(remoteID)
+	if !ok || len(remote.Nicknames) != 1 || remote.Nicknames[0].Value != nickname {
+		t.Fatalf("delayed update exported stale contact: %+v", remote.Nicknames)
+	}
+}
+
 func TestScenario_RestoreDeletedGoogleContact(t *testing.T) {
 	for _, purged := range []bool{false, true} {
 		t.Run(fmt.Sprintf("purged=%t", purged), func(t *testing.T) {

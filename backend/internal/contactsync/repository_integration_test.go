@@ -322,6 +322,81 @@ func TestJobRepositoryListPendingRetriesFailedJobsWithBackoff(t *testing.T) {
 	}
 }
 
+func TestJobRepositoryDefersWithoutConsumingAttemptsAndKeepsDeliveries(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+	owner := createSyncTestUser(t, ctx, pool, "deferred-job-owner")
+	other := createSyncTestUser(t, ctx, pool, "deferred-job-other")
+	ownerCtx := authn.WithUserID(ctx, owner)
+	personID := createSyncTestPerson(t, ctx, pool, owner)
+	accounts := NewRepository(pool)
+	account, err := accounts.Create(ownerCtx, &Account{Provider: "google", ProviderAccountID: "deferred-job-google"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM sync_accounts WHERE id = $1", account.ID) })
+	jobs := NewJobRepository(pool)
+	job, err := jobs.Create(ownerCtx, &Job{PersonID: personID, Kind: ChangeKindUpdated})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.MarkFailed(ownerCtx, job.ID, "real failure"); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.Defer(authn.WithUserID(ctx, other), job.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deferring another owner's job: %v", err)
+	}
+	for range 2 {
+		if err := jobs.Defer(ownerCtx, job.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var status string
+	var attempts int
+	if err := pool.QueryRow(ctx, "SELECT status, attempts FROM sync_jobs WHERE id = $1", job.ID).Scan(&status, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if status != JobStatusDeferred || attempts != 1 {
+		t.Fatalf("deferred state = %s attempts=%d", status, attempts)
+	}
+	count, err := jobs.CountPendingForPerson(ctx, &owner, personID)
+	if err != nil || count != 1 {
+		t.Fatalf("pending count = %d, err=%v", count, err)
+	}
+	list, err := jobs.ListPending(ownerCtx, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pending := range list {
+		if pending.ID == job.ID {
+			t.Fatal("deferred job returned before its delay")
+		}
+	}
+	if _, err := pool.Exec(ctx, "UPDATE sync_jobs SET updated_at = now() - interval '1 minute' WHERE id = $1", job.ID); err != nil {
+		t.Fatal(err)
+	}
+	list, err = jobs.ListPending(ownerCtx, 50)
+	if err != nil || len(list) != 1 || list[0].ID != job.ID {
+		t.Fatalf("deferred job after delay = %+v, err=%v", list, err)
+	}
+	for range 2 {
+		if err := jobs.MarkDelivered(ownerCtx, job.ID, account.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	delivered, err := jobs.DeliveredAccounts(ownerCtx, job.ID)
+	if err != nil || len(delivered) != 1 || !delivered[account.ID] {
+		t.Fatalf("deliveries = %v, err=%v", delivered, err)
+	}
+	if err := jobs.Delete(ownerCtx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	var remaining int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM sync_job_deliveries WHERE job_id = $1", job.ID).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("deliveries after job deletion = %d, err=%v", remaining, err)
+	}
+}
+
 // TestUpdateSyncStateDoesNotClobberUserSettings guards a real production
 // incident: a user changed sync_frequency_minutes via PATCH /sync-accounts
 // while a long-running Sync() was still in flight for that account (a

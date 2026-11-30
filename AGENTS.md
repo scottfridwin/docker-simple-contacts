@@ -161,6 +161,8 @@ docs/design/            authoritative design documents
   letting two overlapping pulls race and duplicate contacts - the periodic
   scheduler and the post-OAuth-connect trigger can otherwise both fire for
   the same account while a large/rate-limited pull is still in flight.
+  Busy job-scoped syncs are deferred without consuming a failure attempt;
+  successful account deliveries are recorded so retries skip those accounts.
   In-process only; would need a DB advisory lock if ever scaled to
   multiple backend replicas. A 429 retry (`Adapter.do`) prefers Google's
   `Retry-After` header, then a `window_start_time`-derived wait for its

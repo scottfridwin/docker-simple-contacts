@@ -871,13 +871,10 @@ func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session
 		}
 		return fmt.Errorf("checking access to person %s: %w", job.PersonID, err)
 	}
-	record := snapshotToRecord(job.Snapshot)
-	if job.Kind == contactsync.ChangeKindRestored {
-		record = snapshotToRecord(current.Snapshot(current.OwnerID))
-	}
+	record := snapshotToRecord(current.Snapshot(current.OwnerID))
 	record.ExternalID = remoteID
-	record = a.attachRelationsForExport(ctx, job.Snapshot.ID, job.Snapshot.UpdatedAt, record)
-	record = a.attachPhotoForExport(ctx, job.Snapshot.ID, record)
+	record = a.attachRelationsForExport(ctx, current.ID, current.UpdatedAt, record)
+	record = a.attachPhotoForExport(ctx, current.ID, record)
 	providerRecord, err := a.UpsertRecord(ctx, session, record)
 	if err != nil {
 		var apiErr *apiError
@@ -1434,11 +1431,8 @@ type reauthRequiredError struct {
 func (e *reauthRequiredError) Error() string { return e.err.Error() }
 func (e *reauthRequiredError) Unwrap() error { return e.err }
 
-// ErrSyncInProgress is returned by a job-scoped Sync call that lost the race
-// against another sync already running for the same account. It's a
-// transient condition, not a real failure - the caller should let the
-// existing job retry/backoff mechanism try again shortly.
-var ErrSyncInProgress = errors.New("google sync already in progress for this account")
+// ErrSyncInProgress is returned when another sync is running for the account.
+var ErrSyncInProgress = contactsync.ErrSyncInProgress
 
 func sessionFromAccount(account contactsync.Account) (contactsync.AuthSession, error) {
 	if account.AccessToken == nil || strings.TrimSpace(*account.AccessToken) == "" {
