@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,6 +103,77 @@ func TestRepositoryCRUD(t *testing.T) {
 	// Purge with a zero window should remove the just-deleted record.
 	if _, err := repo.PurgeExpired(ctx, -time.Hour); err != nil {
 		t.Fatalf("purge: %v", err)
+	}
+}
+
+func TestPhotoRevisionProtectsConcurrentReplacementAndAuthorization(t *testing.T) {
+	pool := newTestPool(t)
+	repo := NewRepository(pool)
+	ctx := context.Background()
+	owner := createTestUser(t, ctx, pool, "photo-revision-owner")
+	other := createTestUser(t, ctx, pool, "photo-revision-other")
+	ownerCtx := authn.WithUserID(ctx, owner)
+	otherCtx := authn.WithUserID(ctx, other)
+	created, validation, err := NewService(repo).Create(ownerCtx, CreateInput{FirstName: "Photo", LastName: "Test"})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("create person: %v %v", validation, err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM persons WHERE id = $1", created.ID) })
+	hasPhoto, _, revision, err := repo.GetPhotoRevision(ownerCtx, created.ID)
+	if err != nil || hasPhoto {
+		t.Fatalf("initial photo state = %v, %d, %v", hasPhoto, revision, err)
+	}
+	if err := repo.ReplacePhotoIfRevision(otherCtx, created.ID, revision, []byte("other"), "image/png", strings.Repeat("a", 64), time.Now()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unauthorized replacement = %v", err)
+	}
+	if err := repo.ReplacePhotoIfRevision(ownerCtx, created.ID, revision, []byte("first"), "image/png", strings.Repeat("a", 64), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	_, _, revision, err = repo.GetPhotoRevision(ownerCtx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpsertPhoto(ownerCtx, created.ID, []byte("new"), "image/png", strings.Repeat("b", 64), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	err = repo.ReplacePhotoIfRevision(ownerCtx, created.ID, revision, nil, "", "", time.Time{})
+	var conflict *ConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("stale remote delete = %v, want conflict", err)
+	}
+	data, _, _, _, err := repo.GetPhoto(ownerCtx, created.ID)
+	if err != nil || string(data) != "new" {
+		t.Fatalf("photo after conflict = %q, err=%v", data, err)
+	}
+	_, _, revision, err = repo.GetPhotoRevision(ownerCtx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReplacePhotoIfRevision(ownerCtx, created.ID, revision, nil, "", "", time.Time{}); err != nil {
+		t.Fatalf("remote delete: %v", err)
+	}
+	data, _, _, _, err = repo.GetPhoto(ownerCtx, created.ID)
+	if err != nil || len(data) != 0 {
+		t.Fatalf("photo after delete = %q, err=%v", data, err)
+	}
+	var email string
+	if err := pool.QueryRow(ctx, "SELECT email FROM users WHERE id = $1", other).Scan(&email); err != nil {
+		t.Fatal(err)
+	}
+	_, validation, err = NewService(repo).CreateShare(ownerCtx, created.ID, email)
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("share person: %v %v", validation, err)
+	}
+	_, _, revision, err = repo.GetPhotoRevision(otherCtx, created.ID)
+	if err != nil {
+		t.Fatalf("shared photo state: %v", err)
+	}
+	if err := repo.ReplacePhotoIfRevision(otherCtx, created.ID, revision, []byte("shared"), "image/png", strings.Repeat("c", 64), time.Now()); err != nil {
+		t.Fatalf("shared photo replacement: %v", err)
+	}
+	data, _, _, _, err = repo.GetPhoto(ownerCtx, created.ID)
+	if err != nil || string(data) != "shared" {
+		t.Fatalf("owner photo after shared replacement = %q, err=%v", data, err)
 	}
 }
 

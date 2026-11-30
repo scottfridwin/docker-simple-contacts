@@ -3,6 +3,7 @@
 package google
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -87,6 +88,126 @@ type scenario struct {
 	adapter  *Adapter
 	accounts *contactsync.Repository
 	account  contactsync.Account
+}
+
+func TestScenario_ConcurrentPhotoChangesDuringDownload(t *testing.T) {
+	for _, action := range []string{"replace", "delete", "add-and-delete"} {
+		t.Run(action, func(t *testing.T) {
+			sc := newScenario(t)
+			local := sc.createLocal("Mary", "Jackson")
+			if action != "add-and-delete" {
+				if err := sc.people.UpsertPhoto(sc.ctx, local.ID, []byte("old"), "image/png", strings.Repeat("a", 64), time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			photo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				switch action {
+				case "replace", "add-and-delete":
+					if err := sc.people.UpsertPhoto(sc.ctx, local.ID, []byte("local"), "image/png", strings.Repeat("b", 64), time.Now()); err != nil {
+						t.Errorf("local photo edit: %v", err)
+						http.Error(w, "local edit failed", http.StatusInternalServerError)
+						return
+					}
+				}
+				if action != "replace" {
+					if err := sc.people.DeletePhoto(sc.ctx, local.ID); err != nil {
+						t.Errorf("local photo delete: %v", err)
+						http.Error(w, "local delete failed", http.StatusInternalServerError)
+						return
+					}
+				}
+				w.Header().Set("Content-Type", "image/png")
+				_, _ = w.Write([]byte("remote"))
+			}))
+			defer photo.Close()
+			remote := contactsync.ProviderRecord{Record: contactsync.Record{Fields: map[string]contactsync.FieldState{
+				"photo": {IsSet: true, Value: photo.URL, UpdatedAt: time.Now()},
+			}}}
+			err := sc.adapter.reconcileRemotePhoto(sc.ctx, contactsync.AuthSession{AccessToken: "test"}, local.ID, remote)
+			var conflict *person.ConflictError
+			if !errors.As(err, &conflict) {
+				t.Fatalf("photo import error = %v, want conflict", err)
+			}
+			data, _, _, _, err := sc.people.GetPhoto(sc.ctx, local.ID)
+			want := ""
+			if action == "replace" {
+				want = "local"
+			}
+			if err != nil || string(data) != want {
+				t.Fatalf("local photo = %q, err=%v, want %q", data, err, want)
+			}
+		})
+	}
+}
+
+func TestScenario_PeriodicSyncPreservesPhotoEditedDuringDownload(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Dorothy", "Johnson")
+	var logs bytes.Buffer
+	sc.adapter.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	photo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := sc.people.UpsertPhoto(sc.ctx, local.ID, []byte("local"), "image/png", strings.Repeat("a", 64), time.Now()); err != nil {
+			t.Errorf("local photo edit: %v", err)
+			http.Error(w, "local edit failed", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("remote"))
+	}))
+	defer photo.Close()
+	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
+		p.Photos = []googlePhoto{{URL: photo.URL}}
+	})
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	data, _, _, _, err := sc.people.GetPhoto(sc.ctx, local.ID)
+	if err != nil || string(data) != "local" {
+		t.Fatalf("local photo = %q, err=%v", data, err)
+	}
+	if !strings.Contains(logs.String(), "failed to store google photo for existing person") {
+		t.Fatalf("photo conflict was not logged: %s", logs.String())
+	}
+}
+
+func TestScenario_GooglePhotoImportAndDelete(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Dorothy", "Johnson")
+	photo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("remote"))
+	}))
+	defer photo.Close()
+	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
+		p.Photos = []googlePhoto{{URL: photo.URL}}
+	})
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	data, _, _, _, err := sc.people.GetPhoto(sc.ctx, local.ID)
+	if err != nil || string(data) != "remote" {
+		t.Fatalf("imported photo = %q, err=%v", data, err)
+	}
+	_, _, revision, err := sc.people.GetPhotoRevision(sc.ctx, local.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, _ := sc.server.get(remoteID)
+	if err := sc.adapter.reconcileRemotePhoto(sc.ctx, contactsync.AuthSession{AccessToken: "test"}, local.ID, toProviderRecord(remote, nil)); err != nil {
+		t.Fatal(err)
+	}
+	_, _, sameRevision, err := sc.people.GetPhotoRevision(sc.ctx, local.ID)
+	if err != nil || sameRevision != revision {
+		t.Fatalf("unchanged photo revision = %d, want %d, err=%v", sameRevision, revision, err)
+	}
+	remote.Photos = nil
+	if err := sc.adapter.reconcileRemotePhoto(sc.ctx, contactsync.AuthSession{AccessToken: "test"}, local.ID, toProviderRecord(remote, nil)); err != nil {
+		t.Fatal(err)
+	}
+	data, _, _, _, err = sc.people.GetPhoto(sc.ctx, local.ID)
+	if err != nil || len(data) != 0 {
+		t.Fatalf("deleted photo = %q, err=%v", data, err)
+	}
 }
 
 func TestScenario_ImportPreservesGoogleRelationships(t *testing.T) {

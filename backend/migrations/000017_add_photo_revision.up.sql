@@ -1,0 +1,1 @@
+ALTER TABLE persons ADD COLUMN photo_revision BIGINT NOT NULL DEFAULT 0;

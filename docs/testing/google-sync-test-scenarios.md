@@ -123,6 +123,12 @@ now carries a `contacts_local_id` userDefined value it didn't have before.
 Its existing Google relationships and other contact fields remain unchanged
 while the tag is added.
 
+If a local photo is changed while a Google photo is being downloaded, the
+import is rejected rather than overwriting the local edit. The current pull
+logs the conflict and can advance its cursor; it does not yet durably retry
+that photo. This guard does not resolve edits that occurred before the
+download began or protect concurrent changes to the Google photo.
+
 **Edge case to also try:** A Google contact with only a last name, or only a
 first name - `remoteToLocal` defaults missing first/last name to the literal
 string `"Unknown"` rather than rejecting the record.

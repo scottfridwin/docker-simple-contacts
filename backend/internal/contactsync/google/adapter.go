@@ -97,6 +97,11 @@ type photoPersonService interface {
 	DeletePhoto(context.Context, uuid.UUID) error
 }
 
+type conditionalPhotoPersonService interface {
+	GetPhotoRevision(context.Context, uuid.UUID) (bool, string, int64, error)
+	ReplacePhotoIfRevision(context.Context, uuid.UUID, int64, []byte, string, string, time.Time) error
+}
+
 // Adapter implements OAuth and People API operations for Google Contacts.
 type Adapter struct {
 	cfg      Config
@@ -686,22 +691,22 @@ func (a *Adapter) reconcileRemotePhoto(ctx context.Context, session contactsync.
 	if !ok || !field.IsSet {
 		return nil
 	}
-	store, ok := a.people.(photoPersonService)
-	if !ok {
+	if _, ok := a.people.(photoPersonService); !ok {
 		return nil
 	}
+	conditionalStore, ok := a.people.(conditionalPhotoPersonService)
+	if !ok {
+		return errors.New("conditional photo updates are not supported")
+	}
+	hasPhoto, currentHash, revision, err := conditionalStore.GetPhotoRevision(ctx, personID)
+	if err != nil {
+		return err
+	}
 	if field.Value == nil {
-		data, _, _, _, err := store.GetPhoto(ctx, personID)
-		if err != nil {
-			if errors.Is(err, person.ErrNotFound) {
-				return nil
-			}
-			return err
-		}
-		if len(data) == 0 {
+		if !hasPhoto {
 			return nil
 		}
-		return store.DeletePhoto(ctx, personID)
+		return conditionalStore.ReplacePhotoIfRevision(ctx, personID, revision, nil, "", "", time.Time{})
 	}
 	photoURL, ok := field.Value.(string)
 	if !ok || strings.TrimSpace(photoURL) == "" {
@@ -741,18 +746,14 @@ func (a *Adapter) reconcileRemotePhoto(ctx context.Context, session contactsync.
 	}
 	sum := sha256.Sum256(data)
 	hash := fmt.Sprintf("%x", sum)
-	current, _, currentHash, _, err := store.GetPhoto(ctx, personID)
-	if err == nil && len(current) > 0 && currentHash == hash {
+	if hasPhoto && currentHash == hash {
 		return nil
-	}
-	if err != nil && !errors.Is(err, person.ErrNotFound) {
-		return err
 	}
 	updatedAt := field.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
 	}
-	return store.UpsertPhoto(ctx, personID, data, mimeType, hash, updatedAt)
+	return conditionalStore.ReplacePhotoIfRevision(ctx, personID, revision, data, mimeType, hash, updatedAt)
 }
 
 func (a *Adapter) reconcilePhotoPayload(ctx context.Context, session contactsync.AuthSession, externalID string, record contactsync.Record) error {
