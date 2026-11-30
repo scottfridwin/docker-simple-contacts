@@ -348,6 +348,126 @@ func TestRepositoryRelationships(t *testing.T) {
 	}
 }
 
+func TestCrossOwnerRelationships(t *testing.T) {
+	pool := newTestPool(t)
+	repo := NewRepository(pool)
+	ctx := context.Background()
+	ownerA := createTestUser(t, ctx, pool, "cross-rel-a")
+	ownerB := createTestUser(t, ctx, pool, "cross-rel-b")
+	other := createTestUser(t, ctx, pool, "cross-rel-other")
+	ctxA := authn.WithUserID(ctx, ownerA)
+	ctxB := authn.WithUserID(ctx, ownerB)
+	ctxOther := authn.WithUserID(ctx, other)
+	a, err := repo.Create(ctxA, &Person{FirstName: "A", DisplayName: "A", CustomFields: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := repo.Create(ctxB, &Person{FirstName: "B", DisplayName: "B", CustomFields: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM persons WHERE id IN ($1, $2)", a.ID, b.ID) })
+
+	input := RelationshipInput{Type: RelationParent, RelatedPersonID: &b.ID}
+	if _, err := repo.CreateRelationship(ctxA, a.ID, input); !errors.Is(err, ErrRelatedPersonNotFound) {
+		t.Fatalf("unshared target: %v", err)
+	}
+	shareA, err := repo.CreateShare(ctxA, a.ID, "cross-rel-b@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateRelationship(ctxA, a.ID, input); !errors.Is(err, ErrRelatedPersonNotFound) {
+		t.Fatalf("one-way share: %v", err)
+	}
+	if _, err := repo.CreateShare(ctxB, b.ID, "cross-rel-a@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(repo)
+	if _, _, err := svc.CreateRelationship(ctxB, a.ID, input); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("recipient cannot manage shared contact relationships: %v", err)
+	}
+	if _, err := svc.ListRelationships(ctxB, a.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("recipient cannot list shared contact relationships: %v", err)
+	}
+	rel, err := repo.CreateRelationship(ctxA, a.ID, input)
+	if err != nil || rel.RelatedPersonName != "B" {
+		t.Fatalf("create relationship: %+v, %v", rel, err)
+	}
+	assertJobs := func(want int) {
+		t.Helper()
+		var count int
+		err := pool.QueryRow(ctx, `SELECT count(*) FROM sync_jobs
+			WHERE (person_id = $1 AND owner_id = $2) OR (person_id = $3 AND owner_id = $4)`,
+			a.ID, ownerA, b.ID, ownerB).Scan(&count)
+		if err != nil || count != want {
+			t.Fatalf("owner-scoped sync jobs = %d, want %d: %v", count, want, err)
+		}
+	}
+	assertJobs(2)
+	for _, tc := range []struct {
+		ctx  context.Context
+		id   uuid.UUID
+		want RelationType
+	}{{ctxA, a.ID, RelationParent}, {ctxB, b.ID, RelationChild}} {
+		views, err := repo.ListRelationships(tc.ctx, tc.id)
+		if err != nil || len(views) != 1 || views[0].Type != tc.want || !views[0].CrossOwner {
+			t.Fatalf("relationships for %s: %+v, %v", tc.id, views, err)
+		}
+	}
+	if views, err := repo.ListRelationships(ctxOther, a.ID); err != nil || len(views) != 0 {
+		t.Fatalf("unrelated account sees relationships: %+v, %v", views, err)
+	}
+	if _, err := repo.CreateRelationship(ctxB, b.ID, RelationshipInput{Type: RelationChild, RelatedPersonID: &a.ID}); !errors.Is(err, ErrRelationshipExists) {
+		t.Fatalf("reverse duplicate: %v", err)
+	}
+	if err := repo.DeleteRelationship(ctxOther, a.ID, rel.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unauthorized delete: %v", err)
+	}
+	if err := repo.ReplaceRelationships(ctxA, a.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if views, err := repo.ListRelationships(ctxA, a.ID); err != nil || len(views) != 1 {
+		t.Fatalf("provider replacement removed cross-owner link: %+v, %v", views, err)
+	}
+	if err := repo.DeleteShare(ctxA, a.ID, shareA.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertJobs(4)
+	for _, tc := range []struct {
+		ctx context.Context
+		id  uuid.UUID
+	}{{ctxA, a.ID}, {ctxB, b.ID}} {
+		if views, err := repo.ListRelationships(tc.ctx, tc.id); err != nil || len(views) != 0 {
+			t.Fatalf("relationship visible after revoke: %+v, %v", views, err)
+		}
+	}
+	if _, err := repo.CreateShare(ctxA, a.ID, "cross-rel-b@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	assertJobs(6)
+	if views, err := repo.ListRelationships(ctxB, b.ID); err != nil || len(views) != 1 {
+		t.Fatalf("relationship not restored after re-share: %+v, %v", views, err)
+	}
+	if err := repo.DeleteShareByRecipient(ctxB, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertJobs(8)
+	if views, err := repo.ListRelationships(ctxB, b.ID); err != nil || len(views) != 0 {
+		t.Fatalf("relationship visible after recipient leaves: %+v, %v", views, err)
+	}
+	if _, err := repo.CreateShare(ctxA, a.ID, "cross-rel-b@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	assertJobs(10)
+	if err := repo.DeleteRelationship(ctxB, b.ID, rel.ID); err != nil {
+		t.Fatalf("delete from reverse side: %v", err)
+	}
+	assertJobs(12)
+	if views, err := repo.ListRelationships(ctxA, a.ID); err != nil || len(views) != 0 {
+		t.Fatalf("relationship remains after reverse delete: %+v, %v", views, err)
+	}
+}
+
 // TestRepositoryRelationshipCap guards the unbounded-growth fix: once a
 // Person has MaxRelationshipsPerPerson relationships recorded from its own
 // perspective, one more must be rejected.

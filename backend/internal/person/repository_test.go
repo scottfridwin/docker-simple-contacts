@@ -46,6 +46,8 @@ func (s scanStub) Scan(dest ...any) error {
 			*d = value.(bool)
 		case *int64:
 			*d = value.(int64)
+		case *int:
+			*d = value.(int)
 		case *time.Time:
 			*d = value.(time.Time)
 		case **time.Time:
@@ -64,6 +66,128 @@ type photoPoolStub struct {
 	execErr error
 	query   string
 	args    []any
+}
+
+type relationshipRowsStub struct {
+	pgx.Rows
+	records []scanStub
+	index   int
+	err     error
+}
+
+func (r *relationshipRowsStub) Next() bool {
+	if r.index >= len(r.records) {
+		return false
+	}
+	r.index++
+	return true
+}
+func (r *relationshipRowsStub) Scan(dest ...any) error { return r.records[r.index-1].Scan(dest...) }
+func (r *relationshipRowsStub) Err() error             { return r.err }
+func (r *relationshipRowsStub) Close()                 {}
+
+type relationshipTxStub struct {
+	pgx.Tx
+	rows       []pgx.Row
+	queryRows  pgx.Rows
+	queryErr   error
+	execErrAt  int
+	execCount  int
+	committed  bool
+	rolledBack bool
+}
+
+func (tx *relationshipTxStub) QueryRow(context.Context, string, ...any) pgx.Row {
+	row := tx.rows[0]
+	tx.rows = tx.rows[1:]
+	return row
+}
+func (tx *relationshipTxStub) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return tx.queryRows, tx.queryErr
+}
+func (tx *relationshipTxStub) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	tx.execCount++
+	if tx.execCount == tx.execErrAt {
+		return pgconn.CommandTag{}, errors.New("sync job write failed")
+	}
+	return pgconn.NewCommandTag("INSERT 0 1"), nil
+}
+func (tx *relationshipTxStub) Commit(context.Context) error { tx.committed = true; return nil }
+func (tx *relationshipTxStub) Rollback(context.Context) error {
+	tx.rolledBack = true
+	return nil
+}
+
+type relationshipPoolStub struct {
+	repositoryPool
+	tx       *relationshipTxStub
+	beginErr error
+}
+
+func (p *relationshipPoolStub) Begin(context.Context) (pgx.Tx, error) {
+	return p.tx, p.beginErr
+}
+
+func relationshipPersonRow(id, owner uuid.UUID) scanStub {
+	now := time.Now()
+	return scanStub{values: []any{id, "First", []string{}, "Last", "First Last",
+		(*string)(nil), (*string)(nil), (*string)(nil),
+		[]contactsync.LabeledValue{}, []contactsync.LabeledValue{}, []contactsync.Address{},
+		(*contactsync.Organization)(nil), (*string)(nil), map[string]any{}, false, []string{},
+		now, now, (*time.Time)(nil), &owner, (*string)(nil)}}
+}
+
+func TestCrossOwnerRelationshipOutboxIsAtomic(t *testing.T) {
+	personID, relatedID, ownerA, ownerB := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "success", true: "job failure"}[fail], func(t *testing.T) {
+			tx := &relationshipTxStub{
+				rows: []pgx.Row{
+					scanStub{values: []any{"Related", true}},
+					scanStub{values: []any{false}},
+					scanStub{values: []any{0}},
+					scanStub{values: []any{uuid.New(), time.Now()}},
+				},
+				queryRows: &relationshipRowsStub{records: []scanStub{
+					relationshipPersonRow(personID, ownerA), relationshipPersonRow(relatedID, ownerB),
+				}},
+			}
+			if fail {
+				tx.execErrAt = 3
+			}
+			repo := &Repository{pool: &relationshipPoolStub{tx: tx}}
+			view, err := repo.CreateRelationship(authn.WithUserID(context.Background(), ownerA), personID,
+				RelationshipInput{Type: RelationSpouse, RelatedPersonID: &relatedID})
+			if fail {
+				if err == nil || tx.committed || !tx.rolledBack {
+					t.Fatalf("failed outbox must roll back: view=%+v err=%v committed=%v", view, err, tx.committed)
+				}
+			} else if err != nil || view == nil || view.RelatedPersonName != "Related" || !tx.committed || tx.execCount != 3 {
+				t.Fatalf("create = %+v, err=%v committed=%v writes=%d", view, err, tx.committed, tx.execCount)
+			}
+		})
+	}
+}
+
+func TestCrossOwnerRelationshipRejectsUnavailableOrDuplicate(t *testing.T) {
+	id, related := uuid.New(), uuid.New()
+	for _, tc := range []struct {
+		name string
+		rows []pgx.Row
+		want error
+	}{
+		{"unavailable", []pgx.Row{scanStub{err: pgx.ErrNoRows}}, ErrRelatedPersonNotFound},
+		{"duplicate", []pgx.Row{scanStub{values: []any{"Related", true}}, scanStub{values: []any{true}}}, ErrRelationshipExists},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := &relationshipTxStub{rows: tc.rows}
+			repo := &Repository{pool: &relationshipPoolStub{tx: tx}}
+			_, err := repo.CreateRelationship(context.Background(), id, RelationshipInput{Type: RelationSpouse, RelatedPersonID: &related})
+			if !errors.Is(err, tc.want) || tx.committed || !tx.rolledBack {
+				t.Fatalf("error=%v committed=%v", err, tx.committed)
+			}
+		})
+	}
 }
 
 func (p *photoPoolStub) QueryRow(_ context.Context, query string, args ...any) pgx.Row {

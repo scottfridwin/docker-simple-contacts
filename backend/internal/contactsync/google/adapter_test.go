@@ -1017,6 +1017,59 @@ func TestAttachRelationsForExport(t *testing.T) {
 	}
 }
 
+func TestReconcileRelationshipsKeepsCrossOwnerLink(t *testing.T) {
+	relatedID := uuid.New()
+	svc := &relPersonService{
+		stubPersonService: stubPersonService{t: t},
+		relationships: []person.RelationshipView{{
+			Type: person.RelationSpouse, RelatedPersonID: &relatedID,
+			RelatedPersonName: "Shared Person", CrossOwner: true,
+		}},
+	}
+	adapter := &Adapter{people: svc, logger: slog.Default()}
+	fields := map[string]contactsync.FieldState{
+		"relations": {IsSet: true, Value: []contactsync.LabeledValue{
+			{Label: string(person.RelationSpouse), Value: "Shared Person"},
+		}},
+	}
+	adapter.reconcileRelationships(context.Background(), uuid.New(), fields)
+	if len(svc.replacedInputs) != 0 {
+		t.Fatalf("provider created a duplicate: %+v", svc.replacedInputs)
+	}
+}
+
+func TestUpsertRecordPreservesUnspecifiedRelations(t *testing.T) {
+	var masks []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/contactGroups":
+			_, _ = w.Write([]byte(`{"contactGroups":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/people/1":
+			_, _ = w.Write([]byte(`{"resourceName":"people/1","etag":"etag"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/people/1:updateContact":
+			masks = append(masks, r.URL.Query().Get("updatePersonFields"))
+			_, _ = w.Write([]byte(`{"resourceName":"people/1","etag":"etag"}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	adapter := &Adapter{cfg: Config{PeopleBaseURL: server.URL}, http: http.DefaultClient, logger: slog.Default()}
+	record := contactsync.Record{ExternalID: "people/1", Fields: map[string]contactsync.FieldState{}}
+	session := contactsync.AuthSession{AccessToken: "token"}
+	if _, err := adapter.UpsertRecord(context.Background(), session, record); err != nil {
+		t.Fatal(err)
+	}
+	record.Fields["relations"] = contactsync.FieldState{IsSet: true, Value: []contactsync.LabeledValue{}}
+	if _, err := adapter.UpsertRecord(context.Background(), session, record); err != nil {
+		t.Fatal(err)
+	}
+	if len(masks) != 2 || strings.Contains(masks[0], "relations") || !strings.Contains(masks[1], "relations") {
+		t.Fatalf("update masks = %v", masks)
+	}
+}
+
 // TestReconcileRelationshipsDedupesSymmetricGoogleRelations guards the
 // dedup fix: Google can report the same relationship on both contacts (A
 // says "child: B", B says "parent: A"), but that must collapse to exactly

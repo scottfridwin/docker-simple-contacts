@@ -413,7 +413,11 @@ func (a *Adapter) UpsertRecord(ctx context.Context, session contactsync.AuthSess
 		return contactsync.ProviderRecord{}, err
 	}
 	values := url.Values{}
-	values.Set("updatePersonFields", googleUpdatePersonFields)
+	updateFields := googleUpdatePersonFields
+	if relations, ok := record.Fields["relations"]; !ok || !relations.IsSet {
+		updateFields = strings.Replace(updateFields, ",relations", "", 1)
+	}
+	values.Set("updatePersonFields", updateFields)
 	updated, err := a.updateContact(ctx, session.AccessToken, record, current.ETag, values)
 	if isETagConflict(err) {
 		// The contact changed on Google's side between our read of its etag
@@ -817,6 +821,11 @@ func relationshipAlreadyExists(existing []person.RelationshipView, relType perso
 // duplicate rows.
 func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID, fields map[string]contactsync.FieldState) {
 	raw := fieldLabeledValues(fields, "relations")
+	existing, err := a.people.ListRelationships(ctx, personID)
+	if err != nil {
+		a.logger.Warn("failed to load relationships for reconciliation", "person_id", personID, "error", err)
+		return
+	}
 	incoming, err := a.people.ListIncomingRelationships(ctx, personID)
 	if err != nil {
 		a.logger.Warn("failed to load incoming relationships for dedup", "person_id", personID, "error", err)
@@ -830,6 +839,16 @@ func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID
 		}
 		name := strings.TrimSpace(rel.Value)
 		if name == "" {
+			continue
+		}
+		alreadyLinked := false
+		for _, view := range existing {
+			if view.CrossOwner && view.Type == relType && view.RelatedPersonName == name {
+				alreadyLinked = true
+				break
+			}
+		}
+		if alreadyLinked {
 			continue
 		}
 		in := person.RelationshipInput{Type: relType}
