@@ -302,6 +302,25 @@ func (r *Repository) ListDeleted(ctx context.Context, params ListParams) ([]Pers
 // access) to persist changes.
 func (r *Repository) Update(ctx context.Context, id uuid.UUID, p *Person) (*Person, error) {
 	normalizePersonSlices(p)
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("beginning person update: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	lockQuery := `SELECT display_name FROM persons WHERE id = $1 AND deleted_at IS NULL`
+	lockArgs := []any{id}
+	if ownerID, ok := authn.UserID(ctx); ok {
+		lockQuery += ` AND (owner_id = $2 OR EXISTS (SELECT 1 FROM person_shares WHERE person_id = persons.id AND shared_with_user_id = $2))`
+		lockArgs = append(lockArgs, ownerID)
+	}
+	lockQuery += ` FOR NO KEY UPDATE`
+	var previousName string
+	if err := tx.QueryRow(ctx, lockQuery, lockArgs...).Scan(&previousName); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("locking person for update: %w", err)
+	}
 	q := `
 		UPDATE persons
 		SET first_name = $2, middle_names = $3, last_name = $4,
@@ -323,17 +342,34 @@ func (r *Repository) Update(ctx context.Context, id uuid.UUID, p *Person) (*Pers
 		q = strings.Replace(q, "WHERE id = $1", "WHERE id = $1 AND (owner_id = "+ownerPlaceholder+" OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = "+ownerPlaceholder+"))", 1)
 		args = append(args, ownerID)
 	}
-	person, err := scanPerson(r.pool.QueryRow(ctx, q, args...))
+	person, err := scanPerson(tx.QueryRow(ctx, q, args...))
 	if errors.Is(err, pgx.ErrNoRows) {
 		if p.ExpectedUpdatedAt != nil {
+			if err := tx.Rollback(ctx); err != nil {
+				return nil, fmt.Errorf("rolling back conflicting person update: %w", err)
+			}
 			current, currentErr := r.GetAccessible(ctx, id)
 			if currentErr == nil {
 				return nil, &ConflictError{Current: current}
 			}
+			if !errors.Is(currentErr, ErrNotFound) {
+				return nil, fmt.Errorf("loading conflicting person: %w", currentErr)
+			}
 		}
 		return nil, ErrNotFound
 	}
-	return person, err
+	if err != nil {
+		return nil, err
+	}
+	if previousName != person.DisplayName {
+		if err := recordRelationshipRename(ctx, tx, id, previousName); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("committing person update: %w", err)
+	}
+	return person, nil
 }
 
 // SoftDelete marks a Person as deleted (recycle bin). Returns ErrNotFound when

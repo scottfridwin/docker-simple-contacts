@@ -90,6 +90,187 @@ type scenario struct {
 	account  contactsync.Account
 }
 
+func TestScenario_RenamePreservesLinkedRelationships(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cross   bool
+		reverse bool
+	}{
+		{"same-owner-forward", false, false},
+		{"same-owner-reverse", false, true},
+		{"cross-owner-forward", true, false},
+		{"cross-owner-reverse", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newScenario(t)
+			b := a
+			if tc.cross {
+				b = newScenario(t)
+			}
+			alex, remoteID := a.linked("Alex", "Owner")
+			tom := b.createLocal("Tom", "Eckhardt")
+			if tc.cross {
+				ownerA, _ := authn.UserID(a.ctx)
+				ownerB, _ := authn.UserID(b.ctx)
+				var emailA, emailB string
+				if err := a.pool.QueryRow(context.Background(), `SELECT (SELECT email FROM users WHERE id=$1), (SELECT email FROM users WHERE id=$2)`, ownerA, ownerB).Scan(&emailA, &emailB); err != nil {
+					t.Fatal(err)
+				}
+				if _, validation, err := a.people.CreateShare(a.ctx, alex.ID, emailB); err != nil || validation.HasErrors() {
+					t.Fatalf("share Alex: %v %v", validation, err)
+				}
+				if _, validation, err := b.people.CreateShare(b.ctx, tom.ID, emailA); err != nil || validation.HasErrors() {
+					t.Fatalf("share Tom: %v %v", validation, err)
+				}
+			}
+			creator, source, target, relationType := a, alex.ID, tom.ID, person.RelationParent
+			if tc.reverse {
+				creator, source, target, relationType = b, tom.ID, alex.ID, person.RelationChild
+			}
+			relationship, validation, err := creator.people.CreateRelationship(creator.ctx, source, person.RelationshipInput{Type: relationType, RelatedPersonID: &target})
+			if err != nil || validation.HasErrors() {
+				t.Fatalf("create relationship: %v %v", validation, err)
+			}
+			var before int
+			if err := a.pool.QueryRow(context.Background(), `SELECT count(*) FROM sync_jobs WHERE person_id = $1`, alex.ID).Scan(&before); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"Thomas", "Thom"} {
+				if _, validation, err := b.people.Update(b.ctx, tom.ID, person.UpdateInput{FirstNameSet: true, FirstName: &name}); err != nil || validation.HasErrors() {
+					t.Fatalf("rename: %v %v", validation, err)
+				}
+			}
+			var queued int
+			if err := a.pool.QueryRow(context.Background(), `SELECT count(*) FROM sync_jobs WHERE person_id = $1 AND owner_id = $2`, alex.ID, alex.OwnerID).Scan(&queued); err != nil || queued != before+2 {
+				t.Fatalf("related contact jobs = %d, want %d: %v", queued, before+2, err)
+			}
+			// A different current contact with the old name must not steal the link.
+			a.createLocal("Tom", "Eckhardt")
+			for _, oldName := range []string{"Tom Eckhardt", "Thomas Eckhardt"} {
+				a.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
+					p.Relations = []googleRelation{{Type: "parent", Person: oldName}, {Type: "sibling", Person: "Other Person"}}
+				})
+				if err := a.sync(contactsync.Job{}); err != nil {
+					t.Fatal(err)
+				}
+				views, err := a.people.ListRelationships(a.ctx, alex.ID)
+				if err != nil || len(views) != 2 {
+					t.Fatalf("relationships after stale %q: %+v %v", oldName, views, err)
+				}
+				var linked, unrelated bool
+				for _, view := range views {
+					linked = linked || (view.ID == relationship.ID && view.RelatedPersonID != nil && *view.RelatedPersonID == tom.ID && view.RelatedPersonName == "Thom Eckhardt")
+					unrelated = unrelated || (view.RelatedPersonID == nil && view.RelatedPersonName == "Other Person")
+				}
+				if !linked || !unrelated {
+					t.Fatalf("relationship identity or unrelated name lost after stale %q: %+v", oldName, views)
+				}
+			}
+			a.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) { p.Relations = nil })
+			if err := a.sync(contactsync.Job{}); err != nil {
+				t.Fatal(err)
+			}
+			views, err := a.people.ListRelationships(a.ctx, alex.ID)
+			if err != nil || len(views) != 1 || views[0].ID != relationship.ID || views[0].RelatedPersonID == nil || *views[0].RelatedPersonID != tom.ID {
+				t.Fatalf("Google omission removed local relationship: %+v %v", views, err)
+			}
+			if err := a.sync(contactsync.Job{PersonID: alex.ID, Kind: contactsync.ChangeKindUpdated}); err != nil {
+				t.Fatal(err)
+			}
+			remote, _ := a.server.get(remoteID)
+			var updated bool
+			for _, rel := range remote.Relations {
+				updated = updated || (rel.Type == "parent" && rel.Person == "Thom Eckhardt")
+				if rel.Person == "Tom Eckhardt" || rel.Person == "Thomas Eckhardt" {
+					t.Fatalf("stale Google relation: %+v", remote.Relations)
+				}
+			}
+			if !updated {
+				t.Fatalf("renamed Google relationship missing: %+v", remote.Relations)
+			}
+			var beforeDeleteA, beforeDeleteB int
+			if err := a.pool.QueryRow(context.Background(), `SELECT (SELECT count(*) FROM sync_jobs WHERE person_id=$1), (SELECT count(*) FROM sync_jobs WHERE person_id=$2)`, alex.ID, tom.ID).Scan(&beforeDeleteA, &beforeDeleteB); err != nil {
+				t.Fatal(err)
+			}
+			if err := creator.people.DeleteRelationship(creator.ctx, source, relationship.ID); err != nil {
+				t.Fatal(err)
+			}
+			var afterDeleteA, afterDeleteB int
+			if err := a.pool.QueryRow(context.Background(), `SELECT (SELECT count(*) FROM sync_jobs WHERE person_id=$1), (SELECT count(*) FROM sync_jobs WHERE person_id=$2)`, alex.ID, tom.ID).Scan(&afterDeleteA, &afterDeleteB); err != nil || afterDeleteA != beforeDeleteA+1 || afterDeleteB != beforeDeleteB+1 {
+				t.Fatalf("relationship deletion jobs = %d, %d (before %d, %d): %v", afterDeleteA, afterDeleteB, beforeDeleteA, beforeDeleteB, err)
+			}
+			for _, name := range []string{"Tom Eckhardt", "Thomas Eckhardt", "Thom Eckhardt"} {
+				a.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
+					p.Relations = []googleRelation{{Type: "parent", Person: name}}
+				})
+				if err := a.sync(contactsync.Job{}); err != nil {
+					t.Fatal(err)
+				}
+				views, err := a.people.ListRelationships(a.ctx, alex.ID)
+				if err != nil || len(views) != 0 {
+					t.Fatalf("Google resurrected deleted relationship %q: %+v %v", name, views, err)
+				}
+			}
+			if err := a.sync(contactsync.Job{PersonID: alex.ID, Kind: contactsync.ChangeKindUpdated}); err != nil {
+				t.Fatal(err)
+			}
+			remote, _ = a.server.get(remoteID)
+			if len(remote.Relations) != 0 {
+				t.Fatalf("deleted relationship remains in Google: %+v", remote.Relations)
+			}
+			recreated, validation, err := creator.people.CreateRelationship(creator.ctx, source, person.RelationshipInput{Type: relationType, RelatedPersonID: &target})
+			if err != nil || validation.HasErrors() {
+				t.Fatalf("recreate relationship: %v %v", validation, err)
+			}
+			a.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
+				p.Relations = []googleRelation{{Type: "parent", Person: "Tom Eckhardt"}}
+			})
+			if err := a.sync(contactsync.Job{}); err != nil {
+				t.Fatal(err)
+			}
+			views, err = a.people.ListRelationships(a.ctx, alex.ID)
+			if err != nil || len(views) != 1 || views[0].ID != recreated.ID || views[0].RelatedPersonID == nil || *views[0].RelatedPersonID != tom.ID {
+				t.Fatalf("recreated relationship lost after stale Google data: %+v %v", views, err)
+			}
+		})
+	}
+}
+
+func TestScenario_GoogleRenameQueuesRelatedContact(t *testing.T) {
+	sc := newScenario(t)
+	alex, alexRemote := sc.linked("Alex", "Owner")
+	tom, tomRemote := sc.linked("Tom", "Eckhardt")
+	rel, validation, err := sc.people.CreateRelationship(sc.ctx, alex.ID, person.RelationshipInput{Type: person.RelationSpouse, RelatedPersonID: &tom.ID})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("create relationship: %v %v", validation, err)
+	}
+	var before int
+	if err := sc.pool.QueryRow(context.Background(), `SELECT count(*) FROM sync_jobs WHERE person_id = $1 AND status = 'pending'`, alex.ID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	sc.server.mutate(tomRemote, time.Now().Add(time.Hour), func(p *googlePerson) {
+		p.Names = []googleName{{GivenName: "Thomas", FamilyName: "Eckhardt"}}
+	})
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	views, err := sc.people.ListRelationships(sc.ctx, alex.ID)
+	if err != nil || len(views) != 1 || views[0].ID != rel.ID || views[0].RelatedPersonName != "Thomas Eckhardt" {
+		t.Fatalf("relationship after Google rename: %+v %v", views, err)
+	}
+	var jobs int
+	if err := sc.pool.QueryRow(context.Background(), `SELECT count(*) FROM sync_jobs WHERE person_id = $1 AND status = 'pending'`, alex.ID).Scan(&jobs); err != nil || jobs != before+1 {
+		t.Fatalf("related contact jobs = %d, want %d: %v", jobs, before+1, err)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: alex.ID, Kind: contactsync.ChangeKindUpdated}); err != nil {
+		t.Fatal(err)
+	}
+	remote, _ := sc.server.get(alexRemote)
+	if len(remote.Relations) != 1 || remote.Relations[0].Person != "Thomas Eckhardt" {
+		t.Fatalf("related Google contact after rename: %+v", remote.Relations)
+	}
+}
+
 func TestScenario_CrossOwnerRelationshipSync(t *testing.T) {
 	a, b := newScenario(t), newScenario(t)
 	personA, remoteA := a.linked("Alex", "Owner")

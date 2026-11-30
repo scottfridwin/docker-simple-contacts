@@ -88,13 +88,14 @@ func (r *relationshipRowsStub) Close()                 {}
 
 type relationshipTxStub struct {
 	pgx.Tx
-	rows       []pgx.Row
-	queryRows  pgx.Rows
-	queryErr   error
-	execErrAt  int
-	execCount  int
-	committed  bool
-	rolledBack bool
+	rows         []pgx.Row
+	queryRows    pgx.Rows
+	queryResults []pgx.Rows
+	queryErr     error
+	execErrAt    int
+	execCount    int
+	committed    bool
+	rolledBack   bool
 }
 
 func (tx *relationshipTxStub) QueryRow(context.Context, string, ...any) pgx.Row {
@@ -103,6 +104,11 @@ func (tx *relationshipTxStub) QueryRow(context.Context, string, ...any) pgx.Row 
 	return row
 }
 func (tx *relationshipTxStub) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	if len(tx.queryResults) > 0 {
+		rows := tx.queryResults[0]
+		tx.queryResults = tx.queryResults[1:]
+		return rows, tx.queryErr
+	}
 	return tx.queryRows, tx.queryErr
 }
 func (tx *relationshipTxStub) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
@@ -143,7 +149,7 @@ func TestCrossOwnerRelationshipOutboxIsAtomic(t *testing.T) {
 		t.Run(map[bool]string{false: "success", true: "job failure"}[fail], func(t *testing.T) {
 			tx := &relationshipTxStub{
 				rows: []pgx.Row{
-					scanStub{values: []any{"Related", true}},
+					scanStub{values: []any{"Related"}},
 					scanStub{values: []any{false}},
 					scanStub{values: []any{0}},
 					scanStub{values: []any{uuid.New(), time.Now()}},
@@ -153,7 +159,7 @@ func TestCrossOwnerRelationshipOutboxIsAtomic(t *testing.T) {
 				}},
 			}
 			if fail {
-				tx.execErrAt = 3
+				tx.execErrAt = 5
 			}
 			repo := &Repository{pool: &relationshipPoolStub{tx: tx}}
 			view, err := repo.CreateRelationship(authn.WithUserID(context.Background(), ownerA), personID,
@@ -162,7 +168,7 @@ func TestCrossOwnerRelationshipOutboxIsAtomic(t *testing.T) {
 				if err == nil || tx.committed || !tx.rolledBack {
 					t.Fatalf("failed outbox must roll back: view=%+v err=%v committed=%v", view, err, tx.committed)
 				}
-			} else if err != nil || view == nil || view.RelatedPersonName != "Related" || !tx.committed || tx.execCount != 3 {
+			} else if err != nil || view == nil || view.RelatedPersonName != "Related" || !tx.committed || tx.execCount != 5 {
 				t.Fatalf("create = %+v, err=%v committed=%v writes=%d", view, err, tx.committed, tx.execCount)
 			}
 		})
@@ -177,7 +183,7 @@ func TestCrossOwnerRelationshipRejectsUnavailableOrDuplicate(t *testing.T) {
 		want error
 	}{
 		{"unavailable", []pgx.Row{scanStub{err: pgx.ErrNoRows}}, ErrRelatedPersonNotFound},
-		{"duplicate", []pgx.Row{scanStub{values: []any{"Related", true}}, scanStub{values: []any{true}}}, ErrRelationshipExists},
+		{"duplicate", []pgx.Row{scanStub{values: []any{"Related"}}, scanStub{values: []any{true}}}, ErrRelationshipExists},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx := &relationshipTxStub{rows: tc.rows}
@@ -187,6 +193,79 @@ func TestCrossOwnerRelationshipRejectsUnavailableOrDuplicate(t *testing.T) {
 				t.Fatalf("error=%v committed=%v", err, tx.committed)
 			}
 		})
+	}
+}
+
+func TestRenameRelationshipChangesAreAtomic(t *testing.T) {
+	id, related, owner := uuid.New(), uuid.New(), uuid.New()
+	for _, tc := range []struct {
+		name        string
+		previous    string
+		failWrite   int
+		wantWrites  int
+		wantFailure bool
+	}{
+		{"rename", "Former Name", 0, 2, false},
+		{"non-name edit", "First Last", 0, 0, false},
+		{"outbox failure", "Former Name", 2, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			personRow := relationshipPersonRow(id, owner)
+			tx := &relationshipTxStub{
+				rows: []pgx.Row{scanStub{values: []any{tc.previous}}, scanStub{values: personRow.values[:19]}},
+				queryResults: []pgx.Rows{
+					&relationshipRowsStub{records: []scanStub{{values: []any{related}}}},
+					&relationshipRowsStub{records: []scanStub{relationshipPersonRow(related, owner)}},
+				},
+				execErrAt: tc.failWrite,
+			}
+			repo := &Repository{pool: &relationshipPoolStub{tx: tx}}
+			_, err := repo.Update(authn.WithUserID(context.Background(), owner), id, &Person{})
+			if (err != nil) != tc.wantFailure || tx.committed == tc.wantFailure || !tx.rolledBack || tx.execCount != tc.wantWrites {
+				t.Fatalf("update err=%v committed=%v rolledBack=%v writes=%d", err, tx.committed, tx.rolledBack, tx.execCount)
+			}
+		})
+	}
+}
+
+func TestDeleteRenamedRelationshipIsAtomic(t *testing.T) {
+	id, related, owner := uuid.New(), uuid.New(), uuid.New()
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "success", true: "tombstone failure"}[fail], func(t *testing.T) {
+			tx := &relationshipTxStub{
+				rows: []pgx.Row{scanStub{values: []any{id, &related, false, true, "spouse", "Alex", "Tom",
+					[]string{"Old Alex"}, []string{"Old Tom"}}}},
+				queryResults: []pgx.Rows{
+					&relationshipRowsStub{},
+					&relationshipRowsStub{records: []scanStub{
+						relationshipPersonRow(id, owner), relationshipPersonRow(related, owner),
+					}},
+				},
+			}
+			if fail {
+				tx.execErrAt = 2
+			}
+			repo := &Repository{pool: &relationshipPoolStub{tx: tx}}
+			err := repo.DeleteRelationship(authn.WithUserID(context.Background(), owner), id, uuid.New())
+			if (err != nil) != fail || tx.committed == fail || !tx.rolledBack {
+				t.Fatalf("delete err=%v committed=%v rolledBack=%v", err, tx.committed, tx.rolledBack)
+			}
+		})
+	}
+}
+
+func TestReplaceRelationshipsRollsBackOnWriteFailure(t *testing.T) {
+	id, related := uuid.New(), uuid.New()
+	name := "Former Name"
+	for _, failWrite := range []int{0, 1, 2} {
+		tx := &relationshipTxStub{queryRows: &relationshipRowsStub{}, execErrAt: failWrite}
+		repo := &Repository{pool: &relationshipPoolStub{tx: tx}}
+		err := repo.ReplaceRelationships(context.Background(), id, []RelationshipInput{
+			{Type: RelationSpouse, RelatedPersonID: &related, ProviderName: name},
+		})
+		if (err != nil) != (failWrite != 0) || tx.committed != (failWrite == 0) || !tx.rolledBack {
+			t.Fatalf("failure at write %d: err=%v committed=%v rolledBack=%v", failWrite, err, tx.committed, tx.rolledBack)
+		}
 	}
 }
 

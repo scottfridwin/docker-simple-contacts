@@ -51,21 +51,21 @@ func (r *Repository) CreateRelationship(ctx context.Context, personID uuid.UUID,
 		ownerArg = ownerID
 	}
 	name := ""
-	var crossOwner bool
 	if in.RelatedPersonID != nil {
 		// Serialize opposite-direction creates of the same pair.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(LEAST($1::text, $2::text) || ':' || GREATEST($1::text, $2::text), 0))`, personID, *in.RelatedPersonID); err != nil {
 			return nil, fmt.Errorf("locking relationship pair: %w", err)
 		}
 		err := tx.QueryRow(ctx, `
-			SELECT target.display_name, source.owner_id IS DISTINCT FROM target.owner_id
+			SELECT target.display_name
 			FROM persons source JOIN persons target ON target.id = $2
 			WHERE source.id = $1 AND source.deleted_at IS NULL AND target.deleted_at IS NULL
 			  AND ($3::uuid IS NULL OR source.owner_id = $3)
 			  AND (source.owner_id IS NOT DISTINCT FROM target.owner_id OR (
 			    EXISTS (SELECT 1 FROM person_shares WHERE person_id = source.id AND shared_with_user_id = target.owner_id)
 			    AND EXISTS (SELECT 1 FROM person_shares WHERE person_id = target.id AND shared_with_user_id = source.owner_id)
-			  ))`, personID, *in.RelatedPersonID, ownerArg).Scan(&name, &crossOwner)
+			  ))
+			FOR SHARE OF source, target`, personID, *in.RelatedPersonID, ownerArg).Scan(&name)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRelatedPersonNotFound
 		}
@@ -111,7 +111,24 @@ func (r *Repository) CreateRelationship(ctx context.Context, personID uuid.UUID,
 		return nil, fmt.Errorf("creating relationship: %w", err)
 	}
 
-	if crossOwner {
+	if in.RelatedPersonID != nil {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO relationship_name_history (relationship_id, person_id, name)
+			SELECT $1, related_person_id, name FROM relationship_name_tombstones
+			WHERE (person_id = $2 AND related_person_id = $3 AND type = $4)
+			   OR (person_id = $3 AND related_person_id = $2 AND type = $5)
+			ON CONFLICT DO NOTHING`, id, personID, *in.RelatedPersonID, string(in.Type), string(in.Type.Inverse())); err != nil {
+			return nil, fmt.Errorf("restoring relationship name history: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM relationship_name_tombstones
+			WHERE (person_id = $1 AND related_person_id = $2 AND type = $3)
+			   OR (person_id = $2 AND related_person_id = $1 AND type = $4)`,
+			personID, *in.RelatedPersonID, string(in.Type), string(in.Type.Inverse())); err != nil {
+			return nil, fmt.Errorf("clearing relationship tombstones: %w", err)
+		}
+	}
+	if in.RelatedPersonID != nil {
 		if err := enqueueRelationshipChanges(ctx, tx, []uuid.UUID{personID, *in.RelatedPersonID}); err != nil {
 			return nil, err
 		}
@@ -278,6 +295,9 @@ func (r *Repository) DeleteRelationship(ctx context.Context, personID, relations
 		return fmt.Errorf("beginning relationship deletion: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockRelationshipContacts(ctx, tx, personID); err != nil {
+		return err
+	}
 	q := `DELETE FROM person_relationships r
 		USING persons p
 		WHERE r.id = $1 AND (r.person_id = $2 OR r.related_person_id = $2) AND p.id = $2`
@@ -295,18 +315,46 @@ func (r *Repository) DeleteRelationship(ctx context.Context, personID, relations
 	q += ` RETURNING r.person_id, r.related_person_id,
 		COALESCE((SELECT source.owner_id IS DISTINCT FROM target.owner_id
 			FROM persons source JOIN persons target ON target.id = r.related_person_id
-			WHERE source.id = r.person_id), false)`
+			WHERE source.id = r.person_id), false),
+		EXISTS (SELECT 1 FROM relationship_name_history h WHERE h.relationship_id = r.id),
+		r.type,
+		COALESCE((SELECT display_name FROM persons WHERE id = r.person_id), ''),
+		COALESCE((SELECT display_name FROM persons WHERE id = r.related_person_id), ''),
+		ARRAY(SELECT name FROM relationship_name_history WHERE relationship_id = r.id AND person_id = r.person_id),
+		ARRAY(SELECT name FROM relationship_name_history WHERE relationship_id = r.id AND person_id = r.related_person_id)`
 	var sourceID uuid.UUID
 	var targetID *uuid.UUID
-	var crossOwner bool
-	err = tx.QueryRow(ctx, q, args...).Scan(&sourceID, &targetID, &crossOwner)
+	var crossOwner, renamed bool
+	var relType, sourceName, targetName string
+	var sourceNames, targetNames []string
+	err = tx.QueryRow(ctx, q, args...).Scan(&sourceID, &targetID, &crossOwner, &renamed,
+		&relType, &sourceName, &targetName, &sourceNames, &targetNames)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
 	if err != nil {
 		return fmt.Errorf("deleting relationship: %w", err)
 	}
-	if crossOwner {
+	if renamed {
+		sourceNames = append(sourceNames, sourceName)
+		targetNames = append(targetNames, targetName)
+		for _, tombstone := range []struct {
+			personID, relatedID uuid.UUID
+			kind                RelationType
+			names               []string
+		}{
+			{sourceID, *targetID, RelationType(relType), targetNames},
+			{*targetID, sourceID, RelationType(relType).Inverse(), sourceNames},
+		} {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO relationship_name_tombstones (person_id, related_person_id, type, name)
+				SELECT $1, $2, $3, name FROM unnest($4::text[]) AS names(name)
+				ON CONFLICT DO NOTHING`, tombstone.personID, tombstone.relatedID, string(tombstone.kind), tombstone.names); err != nil {
+				return fmt.Errorf("recording relationship removal: %w", err)
+			}
+		}
+	}
+	if crossOwner || renamed {
 		if err := enqueueRelationshipChanges(ctx, tx, []uuid.UUID{sourceID, *targetID}); err != nil {
 			return err
 		}
@@ -355,6 +403,65 @@ func enqueueRelationshipChanges(ctx context.Context, tx pgx.Tx, ids []uuid.UUID)
 	return nil
 }
 
+func recordRelationshipRename(ctx context.Context, tx pgx.Tx, personID uuid.UUID, oldName string) error {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO relationship_name_history (relationship_id, person_id, name)
+		SELECT id, $1, $2 FROM person_relationships
+		WHERE related_person_id IS NOT NULL AND (person_id = $1 OR related_person_id = $1)
+		ON CONFLICT DO NOTHING`, personID, oldName); err != nil {
+		return fmt.Errorf("recording relationship name history: %w", err)
+	}
+	q := `
+		SELECT DISTINCT CASE WHEN r.person_id = $1 THEN r.related_person_id ELSE r.person_id END
+		FROM person_relationships r
+		JOIN persons p ON p.id = r.person_id
+		JOIN persons rp ON rp.id = r.related_person_id
+		WHERE (r.person_id = $1 OR r.related_person_id = $1) AND ` + visibleRelationship
+	rows, err := tx.Query(ctx, q, personID)
+	if err != nil {
+		return fmt.Errorf("loading contacts affected by rename: %w", err)
+	}
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return fmt.Errorf("reading contact affected by rename: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return fmt.Errorf("reading contacts affected by rename: %w", err)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return enqueueRelationshipChanges(ctx, tx, ids)
+}
+
+func lockRelationshipContacts(ctx context.Context, tx pgx.Tx, personID uuid.UUID) error {
+	locked, err := tx.Query(ctx, `
+		SELECT p.id FROM persons p
+		WHERE p.id = $1 OR EXISTS (
+			SELECT 1 FROM person_relationships r
+			WHERE (r.person_id = $1 AND r.related_person_id = p.id)
+			   OR (r.related_person_id = $1 AND r.person_id = p.id))
+		ORDER BY p.id FOR NO KEY UPDATE`, personID)
+	if err != nil {
+		return fmt.Errorf("locking relationship contacts: %w", err)
+	}
+	for locked.Next() {
+	}
+	err = locked.Err()
+	locked.Close()
+	if err != nil {
+		return fmt.Errorf("locking relationship contacts: %w", err)
+	}
+	return nil
+}
+
 // ReplaceRelationships replaces every relationship personID created (i.e.
 // rows where person_id = personID) with the given set, used to reconcile
 // relationships pulled from an external provider on each sync. Relationships
@@ -373,9 +480,30 @@ func (r *Repository) ReplaceRelationships(ctx context.Context, personID uuid.UUI
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Serialize reconciliation with renames and relationship creation, including
+	// the reverse side, so a name cannot change between matching and replacement.
+	if err := lockRelationshipContacts(ctx, tx, personID); err != nil {
+		return err
+	}
+
+	var linkedIDs []uuid.UUID
+	var linkedTypes []string
+	for _, in := range desired {
+		if !in.Type.Valid() {
+			continue
+		}
+		if in.RelatedPersonID != nil && *in.RelatedPersonID != personID {
+			linkedIDs = append(linkedIDs, *in.RelatedPersonID)
+			linkedTypes = append(linkedTypes, string(in.Type))
+		}
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM person_relationships r WHERE person_id = $1 AND ($2::uuid IS NULL OR owner_id = $2)
 		AND NOT EXISTS (SELECT 1 FROM persons source JOIN persons target ON target.id = r.related_person_id
-			WHERE source.id = r.person_id AND source.owner_id IS DISTINCT FROM target.owner_id)`, personID, ownerArg); err != nil {
+			WHERE source.id = r.person_id AND source.owner_id IS DISTINCT FROM target.owner_id)
+		AND NOT EXISTS (SELECT 1 FROM unnest($3::uuid[], $4::text[]) AS keep(id, kind)
+			WHERE keep.id = r.related_person_id AND keep.kind = r.type)
+		AND NOT EXISTS (SELECT 1 FROM relationship_name_history h WHERE h.relationship_id = r.id)`,
+		personID, ownerArg, linkedIDs, linkedTypes); err != nil {
 		return fmt.Errorf("clearing existing relationships: %w", err)
 	}
 	for _, in := range desired {
@@ -385,11 +513,23 @@ func (r *Repository) ReplaceRelationships(ctx context.Context, personID uuid.UUI
 		if in.RelatedPersonID != nil && *in.RelatedPersonID == personID {
 			continue
 		}
-		const q = `
+		q := `
 			INSERT INTO person_relationships (owner_id, person_id, related_person_id, related_person_name, type)
-			VALUES ($1, $2, $3, $4, $5)
+			SELECT $1, $2, $3, $4, $5
+			WHERE $6 = '' OR (NOT EXISTS (
+				SELECT 1 FROM person_relationships r
+				JOIN persons p ON p.id = r.person_id
+				JOIN persons rp ON rp.id = r.related_person_id
+				JOIN relationship_name_history h ON h.relationship_id = r.id
+				WHERE h.name = $6 AND ` + visibleRelationship + `
+				  AND ((r.person_id = $2 AND r.type = $5 AND h.person_id = r.related_person_id)
+				    OR (r.related_person_id = $2 AND r.type = $7 AND h.person_id = r.person_id))
+			) AND NOT EXISTS (
+				SELECT 1 FROM relationship_name_tombstones t
+				WHERE t.person_id = $2 AND t.type = $5 AND t.name = $6
+			))
 			ON CONFLICT DO NOTHING`
-		if _, err := tx.Exec(ctx, q, ownerArg, personID, in.RelatedPersonID, in.RelatedPersonName, string(in.Type)); err != nil {
+		if _, err := tx.Exec(ctx, q, ownerArg, personID, in.RelatedPersonID, in.RelatedPersonName, string(in.Type), in.ProviderName, string(in.Type.Inverse())); err != nil {
 			return fmt.Errorf("inserting relationship: %w", err)
 		}
 	}

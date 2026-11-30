@@ -53,6 +53,7 @@ type RelationshipInput struct {
 	Type              RelationType
 	RelatedPersonID   *uuid.UUID
 	RelatedPersonName *string
+	ProviderName      string
 }
 
 // RelationshipView is a relationship as seen from one specific person's

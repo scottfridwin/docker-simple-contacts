@@ -929,6 +929,8 @@ type relPersonService struct {
 	getResult        *person.Person
 	replacedPersonID uuid.UUID
 	replacedInputs   []person.RelationshipInput
+	findErr          error
+	incomingErr      error
 }
 
 func (s *relPersonService) Get(_ context.Context, id uuid.UUID) (*person.Person, error) {
@@ -945,7 +947,7 @@ func (s *relPersonService) Update(_ context.Context, id uuid.UUID, _ person.Upda
 }
 
 func (s *relPersonService) FindByDisplayName(_ context.Context, name string) ([]person.Person, error) {
-	return s.byName[name], nil
+	return s.byName[name], s.findErr
 }
 
 func (s *relPersonService) ReplaceRelationships(_ context.Context, personID uuid.UUID, desired []person.RelationshipInput) error {
@@ -959,7 +961,27 @@ func (s *relPersonService) ListRelationships(context.Context, uuid.UUID) ([]pers
 }
 
 func (s *relPersonService) ListIncomingRelationships(context.Context, uuid.UUID) ([]person.RelationshipView, error) {
-	return s.incoming, nil
+	return s.incoming, s.incomingErr
+}
+
+func TestReconcileRelationshipsStopsOnLookupFailure(t *testing.T) {
+	for _, step := range []string{"incoming", "name"} {
+		t.Run(step, func(t *testing.T) {
+			svc := &relPersonService{stubPersonService: stubPersonService{t: t}}
+			if step == "incoming" {
+				svc.incomingErr = errors.New("incoming lookup failed")
+			} else {
+				svc.findErr = errors.New("name lookup failed")
+			}
+			adapter := &Adapter{people: svc, logger: slog.Default()}
+			adapter.reconcileRelationships(context.Background(), uuid.New(), map[string]contactsync.FieldState{
+				"relations": {IsSet: true, Value: []contactsync.LabeledValue{{Label: "spouse", Value: "Tom Eckhardt"}}},
+			})
+			if svc.replacedPersonID != uuid.Nil {
+				t.Fatal("relationship replacement must not run after a lookup failure")
+			}
+		})
+	}
 }
 
 // TestReconcileRelationshipsLinksUniqueNameMatch guards the agreed matching

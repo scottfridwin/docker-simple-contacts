@@ -478,3 +478,10 @@ Google) or should instead respect the local delete and skip re-creating it.
     (Google doesn't understand arbitrary custom fields, so anything beyond
     the mapped fields is expected to NOT sync - confirm this limitation is
     acceptable/expected, not a bug).
+
+23. **Linked relationship rename and removal.** Link two contacts, rename one
+    repeatedly, and sync while Google still contains its former name. Confirm
+    the original link remains without duplicates, including if another contact
+    has the old name or Google omits the relation. Remove the link in Contacts
+    and confirm stale Google names do not recreate it; recreate the link and
+    confirm subsequent stale names do not replace it.
