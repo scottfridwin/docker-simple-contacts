@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/scottfridlund/contacts/backend/internal/authn"
@@ -30,7 +31,15 @@ func (e *ConflictError) Error() string {
 
 // Repository provides persistence for Person records backed by PostgreSQL.
 type Repository struct {
-	pool *pgxpool.Pool
+	pool repositoryPool
+}
+
+type repositoryPool interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	Begin(context.Context) (pgx.Tx, error)
+	Ping(context.Context) error
 }
 
 // NewRepository constructs a Repository.
