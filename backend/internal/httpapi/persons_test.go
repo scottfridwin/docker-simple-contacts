@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/scottfridlund/contacts/backend/internal/authn"
+	"github.com/scottfridlund/contacts/backend/internal/contactsync"
 	"github.com/scottfridlund/contacts/backend/internal/person"
 )
 
@@ -74,6 +75,41 @@ func (s *errorStore) HardDelete(context.Context, uuid.UUID) error { return s.err
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{items: make(map[uuid.UUID]*person.Person)}
+}
+
+func (f *fakeStore) GetPhoto(_ context.Context, personID uuid.UUID) ([]byte, string, string, *time.Time, error) {
+	p, ok := f.items[personID]
+	if !ok {
+		return nil, "", "", nil, person.ErrNotFound
+	}
+	if len(p.PhotoData) == 0 {
+		return nil, "", "", nil, nil
+	}
+	return append([]byte(nil), p.PhotoData...), p.PhotoMIMEType, p.PhotoSHA256, p.PhotoUpdatedAt, nil
+}
+
+func (f *fakeStore) UpsertPhoto(_ context.Context, personID uuid.UUID, data []byte, mimeType, sha256 string, updatedAt time.Time) error {
+	p, ok := f.items[personID]
+	if !ok {
+		return person.ErrNotFound
+	}
+	p.PhotoData = append([]byte(nil), data...)
+	p.PhotoMIMEType = mimeType
+	p.PhotoSHA256 = sha256
+	p.PhotoUpdatedAt = &updatedAt
+	return nil
+}
+
+func (f *fakeStore) DeletePhoto(_ context.Context, personID uuid.UUID) error {
+	p, ok := f.items[personID]
+	if !ok {
+		return person.ErrNotFound
+	}
+	p.PhotoData = nil
+	p.PhotoMIMEType = ""
+	p.PhotoSHA256 = ""
+	p.PhotoUpdatedAt = nil
+	return nil
 }
 
 func (f *fakeStore) Create(_ context.Context, p *person.Person) (*person.Person, error) {
@@ -350,6 +386,67 @@ func (f *fakeStore) FindByExactName(_ context.Context, firstName, lastName strin
 		}
 	}
 	return out, nil
+}
+
+func TestGetPersonPhotoNotFoundAndMissing(t *testing.T) {
+	handler, store := testRouter()
+
+	unknown := uuid.New()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/persons/"+unknown.String()+"/photo", nil)
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	if resp.Code != http.StatusNotFound {
+		t.Fatalf("unknown photo status = %d, want 404", resp.Code)
+	}
+
+	p, err := store.Create(context.Background(), &person.Person{
+		FirstName: "No", LastName: "Photo", MiddleNames: []string{},
+		Emails: []contactsync.LabeledValue{}, PhoneNumbers: []contactsync.LabeledValue{},
+		Addresses: []contactsync.Address{}, CustomFields: map[string]any{}, Labels: []string{},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/persons/"+p.ID.String()+"/photo", nil)
+	resp = httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	if resp.Code != http.StatusNotFound {
+		t.Fatalf("missing photo status = %d, want 404", resp.Code)
+	}
+}
+
+func TestGetPersonPhoto(t *testing.T) {
+	handler, store := testRouter()
+	p, err := store.Create(context.Background(), &person.Person{
+		FirstName:     "Ada",
+		LastName:      "Lovelace",
+		MiddleNames:   []string{},
+		Emails:        []contactsync.LabeledValue{},
+		PhoneNumbers:  []contactsync.LabeledValue{},
+		Addresses:     []contactsync.Address{},
+		CustomFields:  map[string]any{},
+		Labels:        []string{},
+		PhotoData:     []byte("\x89PNG\r\n\x1a\n"),
+		PhotoMIMEType: "image/png",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if p == nil {
+		t.Fatal("create returned nil")
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/persons/"+p.ID.String()+"/photo", nil)
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", resp.Code, resp.Body.String())
+	}
+	if got := resp.Header().Get("Content-Type"); got != "image/png" {
+		t.Fatalf("content type = %q, want image/png", got)
+	}
+	if resp.Body.String() != "\x89PNG\r\n\x1a\n" {
+		t.Fatalf("unexpected photo bytes")
+	}
 }
 
 func testRouter() (http.Handler, *fakeStore) {

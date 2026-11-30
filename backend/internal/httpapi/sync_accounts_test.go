@@ -92,6 +92,21 @@ func testSyncRouter() http.Handler {
 	return NewRouter(logger, personSvc, personStore, newFakeSyncAccountStore(), nil, []string{"http://localhost:5173"})
 }
 
+func TestListSyncAccountsEmpty(t *testing.T) {
+	h := testSyncRouter()
+	rec := doJSON(t, h, http.MethodGet, "/api/v1/sync-accounts", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var out syncAccountListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Data) != 0 {
+		t.Fatalf("empty account list = %+v", out.Data)
+	}
+}
+
 func TestCreateSyncAccount(t *testing.T) {
 	h := testSyncRouter()
 	rec := doJSON(t, h, http.MethodPost, "/api/v1/sync-accounts", map[string]any{

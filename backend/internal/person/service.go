@@ -44,6 +44,12 @@ type syncNotifier interface {
 	RecordChanged(context.Context, contactsync.PersonChange) error
 }
 
+type photoStore interface {
+	GetPhoto(context.Context, uuid.UUID) ([]byte, string, string, *time.Time, error)
+	UpsertPhoto(context.Context, uuid.UUID, []byte, string, string, time.Time) error
+	DeletePhoto(context.Context, uuid.UUID) error
+}
+
 // Service holds the Person business logic.
 type Service struct {
 	repo     store
@@ -301,6 +307,47 @@ func (s *Service) FindByDisplayName(ctx context.Context, name string) ([]Person,
 // duplicate.
 func (s *Service) FindByExactName(ctx context.Context, firstName, lastName string) ([]Person, error) {
 	return s.repo.FindByExactName(ctx, firstName, lastName)
+}
+
+// GetPhoto returns the canonical image stored for a Person.
+func (s *Service) GetPhoto(ctx context.Context, personID uuid.UUID) ([]byte, string, string, *time.Time, error) {
+	store, ok := s.repo.(photoStore)
+	if !ok {
+		return nil, "", "", nil, nil
+	}
+	return store.GetPhoto(ctx, personID)
+}
+
+// UpsertPhoto stores an image imported from a sync provider.
+func (s *Service) UpsertPhoto(ctx context.Context, personID uuid.UUID, data []byte, mimeType, sha256 string, updatedAt time.Time) error {
+	store, ok := s.repo.(photoStore)
+	if !ok {
+		return nil
+	}
+	if err := store.UpsertPhoto(ctx, personID, data, mimeType, sha256, updatedAt); err != nil {
+		return err
+	}
+	current, err := s.repo.GetAccessible(ctx, personID)
+	if err == nil {
+		s.notify(ctx, contactsync.ChangeKindUpdated, current)
+	}
+	return nil
+}
+
+// DeletePhoto removes an image imported from a sync provider.
+func (s *Service) DeletePhoto(ctx context.Context, personID uuid.UUID) error {
+	store, ok := s.repo.(photoStore)
+	if !ok {
+		return nil
+	}
+	if err := store.DeletePhoto(ctx, personID); err != nil {
+		return err
+	}
+	current, err := s.repo.GetAccessible(ctx, personID)
+	if err == nil {
+		s.notify(ctx, contactsync.ChangeKindUpdated, current)
+	}
+	return nil
 }
 
 // CreateShare grants another account (looked up by exact email match)

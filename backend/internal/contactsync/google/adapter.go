@@ -3,6 +3,8 @@ package google
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,6 +85,12 @@ type personService interface {
 	ReplaceRelationships(context.Context, uuid.UUID, []person.RelationshipInput) error
 	FindByDisplayName(context.Context, string) ([]person.Person, error)
 	FindByExactName(context.Context, string, string) ([]person.Person, error)
+}
+
+type photoPersonService interface {
+	GetPhoto(context.Context, uuid.UUID) ([]byte, string, string, *time.Time, error)
+	UpsertPhoto(context.Context, uuid.UUID, []byte, string, string, time.Time) error
+	DeletePhoto(context.Context, uuid.UUID) error
 }
 
 // Adapter implements OAuth and People API operations for Google Contacts.
@@ -386,6 +394,9 @@ func (a *Adapter) UpsertRecord(ctx context.Context, session contactsync.AuthSess
 		if err := a.reconcileMemberships(ctx, session.AccessToken, resolver, created.ResourceName, created, record); err != nil {
 			a.logger.Warn("failed to sync google group memberships for new contact", "external_id", created.ResourceName, "error", err)
 		}
+		if err := a.reconcilePhotoPayload(ctx, session, created.ResourceName, record); err != nil {
+			a.logger.Warn("failed to sync google photo for new contact", "external_id", created.ResourceName, "error", err)
+		}
 		return toProviderRecord(created, resolver), nil
 	}
 	current, err := a.getContact(ctx, session.AccessToken, record.ExternalID)
@@ -409,6 +420,9 @@ func (a *Adapter) UpsertRecord(ctx context.Context, session contactsync.AuthSess
 	}
 	if err := a.reconcileMemberships(ctx, session.AccessToken, resolver, record.ExternalID, current, record); err != nil {
 		a.logger.Warn("failed to sync google group memberships", "external_id", record.ExternalID, "error", err)
+	}
+	if err := a.reconcilePhotoPayload(ctx, session, record.ExternalID, record); err != nil {
+		a.logger.Warn("failed to sync google photo", "external_id", record.ExternalID, "error", err)
 	}
 	return toProviderRecord(updated, resolver), nil
 }
@@ -595,6 +609,149 @@ func (a *Adapter) attachRelationsForExport(ctx context.Context, personID uuid.UU
 	return record
 }
 
+func (a *Adapter) attachPhotoForExport(ctx context.Context, personID uuid.UUID, record contactsync.Record) contactsync.Record {
+	store, ok := a.people.(photoPersonService)
+	if !ok {
+		return record
+	}
+	data, mimeType, hash, updatedAt, err := store.GetPhoto(ctx, personID)
+	if err != nil {
+		if !errors.Is(err, person.ErrNotFound) {
+			a.logger.Warn("failed to load local person photo", "person_id", personID, "error", err)
+		}
+		return record
+	}
+	if len(data) == 0 {
+		return record
+	}
+	if mimeType == "" {
+		mimeType = http.DetectContentType(data)
+	}
+	if hash == "" {
+		sum := sha256.Sum256(data)
+		hash = fmt.Sprintf("%x", sum)
+	}
+	record.Fields["photo"] = contactsync.FieldState{
+		IsSet: true,
+		Value: &contactsync.Photo{
+			Data:      append([]byte(nil), data...),
+			MIMEType:  mimeType,
+			SHA256:    hash,
+			UpdatedAt: derefTime(updatedAt),
+		},
+		UpdatedAt: derefTime(updatedAt),
+	}
+	return record
+}
+
+func derefTime(v *time.Time) time.Time {
+	if v == nil {
+		return time.Time{}
+	}
+	return *v
+}
+
+func (a *Adapter) reconcileRemotePhoto(ctx context.Context, session contactsync.AuthSession, personID uuid.UUID, remote contactsync.ProviderRecord) error {
+	field, ok := remote.Record.Fields["photo"]
+	if !ok || !field.IsSet {
+		return nil
+	}
+	store, ok := a.people.(photoPersonService)
+	if !ok {
+		return nil
+	}
+	if field.Value == nil {
+		data, _, _, _, err := store.GetPhoto(ctx, personID)
+		if err != nil {
+			if errors.Is(err, person.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		if len(data) == 0 {
+			return nil
+		}
+		return store.DeletePhoto(ctx, personID)
+	}
+	photoURL, ok := field.Value.(string)
+	if !ok || strings.TrimSpace(photoURL) == "" {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, photoURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+session.AccessToken)
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("google photo download returned status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return errors.New("google returned an empty photo")
+	}
+	if len(data) > 1<<20 {
+		return errors.New("google photo exceeds 1 MiB")
+	}
+	mimeType := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
+	if mimeType == "" {
+		mimeType = http.DetectContentType(data)
+	}
+	switch mimeType {
+	case "image/jpeg", "image/png", "image/webp", "image/gif":
+	default:
+		return fmt.Errorf("unsupported google photo type %q", mimeType)
+	}
+	sum := sha256.Sum256(data)
+	hash := fmt.Sprintf("%x", sum)
+	current, _, currentHash, _, err := store.GetPhoto(ctx, personID)
+	if err == nil && len(current) > 0 && currentHash == hash {
+		return nil
+	}
+	if err != nil && !errors.Is(err, person.ErrNotFound) {
+		return err
+	}
+	updatedAt := field.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	return store.UpsertPhoto(ctx, personID, data, mimeType, hash, updatedAt)
+}
+
+func (a *Adapter) reconcilePhotoPayload(ctx context.Context, session contactsync.AuthSession, externalID string, record contactsync.Record) error {
+	field, ok := record.Fields["photo"]
+	if !ok || !field.IsSet {
+		return nil
+	}
+	if a.cfg.DryRun {
+		a.logger.Info("dry run: skipping google photo write", "external_id", externalID)
+		return nil
+	}
+	if field.Value == nil {
+		if strings.TrimSpace(externalID) == "" {
+			return nil
+		}
+		return a.delete(ctx, session.AccessToken, "/"+externalID+":deleteContactPhoto")
+	}
+	photo, ok := field.Value.(*contactsync.Photo)
+	if !ok || len(photo.Data) == 0 {
+		return nil
+	}
+	payload := map[string]any{
+		"photoBytes":   base64.StdEncoding.EncodeToString(photo.Data),
+		"personFields": "photos",
+	}
+	var updated googlePerson
+	return a.patchJSON(ctx, session.AccessToken, "/"+externalID+":updateContactPhoto", payload, &updated)
+}
+
 // relationshipAlreadyExists reports whether existing (personID's incoming,
 // other-person-owned relationships) already contains an entry equivalent to
 // the candidate, so it isn't stored a second time. Google can report the
@@ -672,6 +829,7 @@ func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session
 	record := snapshotToRecord(job.Snapshot)
 	record.ExternalID = remoteID
 	record = a.attachRelationsForExport(ctx, job.Snapshot.ID, job.Snapshot.UpdatedAt, record)
+	record = a.attachPhotoForExport(ctx, job.Snapshot.ID, record)
 	providerRecord, err := a.UpsertRecord(ctx, session, record)
 	if err != nil {
 		return err
@@ -762,6 +920,7 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 		for i := range rows {
 			remoteID := a.remoteIDFor(ctx, accountID, rows[i].ID)
 			record := a.attachRelationsForExport(ctx, rows[i].ID, rows[i].UpdatedAt, personToRecord(rows[i], remoteID))
+			record = a.attachPhotoForExport(ctx, rows[i].ID, record)
 			providerRecord, upsertErr := a.UpsertRecord(ctx, session, record)
 			if upsertErr != nil {
 				// One contact failing to push (a transient error outliving
@@ -860,7 +1019,12 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 		}
 		a.logger.Info("google sync mergeRemoteRecord: created new local person (no tag, no unlinked name match)", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", created.ID)
 		*pending = append(*pending, pendingRelationship{PersonID: created.ID, Fields: remote.Record.Fields})
-		out, upsertErr := a.UpsertRecord(ctx, session, a.attachRelationsForExport(ctx, created.ID, created.UpdatedAt, personToRecord(*created, remote.Record.ExternalID)))
+		if err := a.reconcileRemotePhoto(ctx, session, created.ID, remote); err != nil {
+			a.logger.Warn("failed to store google photo for newly created person", "person_id", created.ID, "error", err)
+		}
+		record := a.attachRelationsForExport(ctx, created.ID, created.UpdatedAt, personToRecord(*created, remote.Record.ExternalID))
+		record = a.attachPhotoForExport(ctx, created.ID, record)
+		out, upsertErr := a.UpsertRecord(ctx, session, record)
 		if upsertErr != nil {
 			a.logger.Error("google sync mergeRemoteRecord: failed to push newly-created person back to google, it will remain unlinked", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", created.ID, "error", upsertErr)
 			return upsertErr
@@ -888,7 +1052,12 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 		}
 		a.logger.Info("google sync mergeRemoteRecord: tagged local_id not found locally, recreated", "account_id", accountID, "external_id", remote.Record.ExternalID, "missing_local_id", localID.String(), "person_id", created.ID)
 		*pending = append(*pending, pendingRelationship{PersonID: created.ID, Fields: remote.Record.Fields})
-		out, upsertErr := a.UpsertRecord(ctx, session, a.attachRelationsForExport(ctx, created.ID, created.UpdatedAt, personToRecord(*created, remote.Record.ExternalID)))
+		if err := a.reconcileRemotePhoto(ctx, session, created.ID, remote); err != nil {
+			a.logger.Warn("failed to store google photo for recreated person", "person_id", created.ID, "error", err)
+		}
+		record := a.attachRelationsForExport(ctx, created.ID, created.UpdatedAt, personToRecord(*created, remote.Record.ExternalID))
+		record = a.attachPhotoForExport(ctx, created.ID, record)
+		out, upsertErr := a.UpsertRecord(ctx, session, record)
 		if upsertErr != nil {
 			return upsertErr
 		}
@@ -919,6 +1088,7 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 			}
 		} else {
 			record := a.attachRelationsForExport(ctx, local.ID, local.UpdatedAt, personToRecord(*local, remote.Record.ExternalID))
+			record = a.attachPhotoForExport(ctx, local.ID, record)
 			out, upsertErr := a.UpsertRecord(ctx, session, record)
 			var apiErr *apiError
 			if upsertErr != nil && errors.As(upsertErr, &apiErr) && apiErr.Status == http.StatusNotFound {
@@ -949,12 +1119,17 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 		if verrs.HasErrors() {
 			return fmt.Errorf("updating local person %s: %s", local.ID.String(), verrs.Error())
 		}
+		if err := a.reconcileRemotePhoto(ctx, session, local.ID, remote); err != nil {
+			a.logger.Warn("failed to store google photo for existing person", "person_id", local.ID, "error", err)
+		}
 		*pending = append(*pending, pendingRelationship{PersonID: local.ID, Fields: remote.Record.Fields})
 		return nil
 	}
 
 	if local.UpdatedAt.After(remoteUpdatedAt) {
-		_, err := a.UpsertRecord(ctx, session, a.attachRelationsForExport(ctx, local.ID, local.UpdatedAt, personToRecord(*local, remote.Record.ExternalID)))
+		record := a.attachRelationsForExport(ctx, local.ID, local.UpdatedAt, personToRecord(*local, remote.Record.ExternalID))
+		record = a.attachPhotoForExport(ctx, local.ID, record)
+		_, err := a.UpsertRecord(ctx, session, record)
 		return err
 	}
 	return nil
@@ -1256,7 +1431,7 @@ func stringPtr(v string) *string {
 // masks we read and write, respectively. Keep these in sync with the mapping
 // logic in toProviderRecord/toGooglePerson below.
 const (
-	googlePersonFields = "names,nicknames,emailAddresses,phoneNumbers,addresses,organizations,biographies,birthdays,relations,metadata,userDefined,memberships"
+	googlePersonFields = "names,nicknames,emailAddresses,phoneNumbers,addresses,organizations,biographies,birthdays,relations,metadata,userDefined,memberships,photos"
 	// memberships is deliberately excluded here: Google rejects an
 	// updateContact call that includes memberships in the update mask when
 	// it would leave the contact with zero memberships (e.g. clearing every
@@ -1458,6 +1633,12 @@ type googlePerson struct {
 	Relations      []googleRelation     `json:"relations"`
 	UserDefined    []googleUserDefined  `json:"userDefined"`
 	Memberships    []googleMembership   `json:"memberships,omitempty"`
+	Photos         []googlePhoto        `json:"photos,omitempty"`
+}
+
+type googlePhoto struct {
+	URL     string `json:"url"`
+	Default bool   `json:"default"`
 }
 
 type googleMetadata struct {
@@ -1783,6 +1964,18 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 	labels, isFavorite := resolveMemberships(in.Memberships, resolver)
 	fields["labels"] = contactsync.FieldState{IsSet: true, Value: labels, UpdatedAt: updatedAt}
 	fields["is_favorite"] = contactsync.FieldState{IsSet: true, Value: isFavorite, UpdatedAt: updatedAt}
+	photoURL := ""
+	for _, photo := range in.Photos {
+		if strings.TrimSpace(photo.URL) != "" {
+			photoURL = strings.TrimSpace(photo.URL)
+			break
+		}
+	}
+	if photoURL != "" {
+		fields["photo"] = contactsync.FieldState{IsSet: true, Value: photoURL, UpdatedAt: updatedAt}
+	} else {
+		fields["photo"] = contactsync.FieldState{IsSet: true, Value: nil, UpdatedAt: updatedAt}
+	}
 	return contactsync.ProviderRecord{
 		Record: contactsync.Record{
 			ExternalID: in.ResourceName,

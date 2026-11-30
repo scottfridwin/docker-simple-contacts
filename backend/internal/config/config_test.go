@@ -28,6 +28,41 @@ func clearEnv(t *testing.T) {
 	t.Setenv("AUTH_DISABLED", "true")
 }
 
+func TestEnvHelpers(t *testing.T) {
+	t.Setenv("CONTACTS_TEST_GET", "value")
+	if got := getEnv("CONTACTS_TEST_GET", "fallback"); got != "value" {
+		t.Fatalf("getEnv = %q", got)
+	}
+	t.Setenv("CONTACTS_TEST_GET", "")
+	if got := getEnv("CONTACTS_TEST_GET", "fallback"); got != "fallback" {
+		t.Fatalf("getEnv fallback = %q", got)
+	}
+	if got := parseOrigins("https://a.example, https://b.example"); len(got) != 2 {
+		t.Fatalf("parseOrigins = %+v", got)
+	}
+	t.Setenv("CONTACTS_TEST_PRIMARY", "")
+	t.Setenv("CONTACTS_TEST_SECONDARY", "second")
+	if got := firstEnv("CONTACTS_TEST_PRIMARY", "CONTACTS_TEST_SECONDARY"); got != "second" {
+		t.Fatalf("firstEnv = %q, want second", got)
+	}
+	t.Setenv("CONTACTS_TEST_BOOL", "")
+	if !getEnvBool("CONTACTS_TEST_BOOL", true) {
+		t.Fatal("unset bool did not use fallback")
+	}
+	t.Setenv("CONTACTS_TEST_BOOL", "invalid")
+	if getEnvBool("CONTACTS_TEST_BOOL", false) != false {
+		t.Fatal("invalid bool did not use fallback")
+	}
+	t.Setenv("CONTACTS_TEST_BOOL", "1")
+	if !getEnvBool("CONTACTS_TEST_BOOL", false) {
+		t.Fatal("true bool parse failed")
+	}
+	t.Setenv("CONTACTS_TEST_BOOL", "0")
+	if getEnvBool("CONTACTS_TEST_BOOL", true) {
+		t.Fatal("false bool parse failed")
+	}
+}
+
 func TestLoadAppliesDefaults(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("DB_HOST", "localhost")

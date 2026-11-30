@@ -32,6 +32,10 @@ type Person struct {
 	UpdatedAt         time.Time                  `json:"updated_at"`
 	DeletedAt         *time.Time                 `json:"deleted_at,omitempty"`
 	ExpectedUpdatedAt *time.Time                 `json:"-"`
+	PhotoData         []byte                     `json:"-"`
+	PhotoMIMEType     string                     `json:"-"`
+	PhotoSHA256       string                     `json:"-"`
+	PhotoUpdatedAt    *time.Time                 `json:"-"`
 
 	// OwnerID is never serialized; it's only used internally to compute
 	// IsOwner/OwnerDisplayName for the current viewer.
@@ -129,7 +133,7 @@ func DeriveDisplayName(firstName string, middleNames []string, lastName string) 
 
 // Snapshot converts a Person into a provider-neutral sync snapshot.
 func (p Person) Snapshot(ownerID *uuid.UUID) contactsync.PersonSnapshot {
-	return contactsync.PersonSnapshot{
+	snapshot := contactsync.PersonSnapshot{
 		ID:           p.ID,
 		OwnerID:      ownerID,
 		FirstName:    p.FirstName,
@@ -151,6 +155,18 @@ func (p Person) Snapshot(ownerID *uuid.UUID) contactsync.PersonSnapshot {
 		CreatedAt:    p.CreatedAt,
 		UpdatedAt:    p.UpdatedAt,
 	}
+	if len(p.PhotoData) > 0 {
+		snapshot.Photo = &contactsync.Photo{
+			Data:      append([]byte(nil), p.PhotoData...),
+			MIMEType:  p.PhotoMIMEType,
+			SHA256:    p.PhotoSHA256,
+			UpdatedAt: time.Time{},
+		}
+		if p.PhotoUpdatedAt != nil {
+			snapshot.Photo.UpdatedAt = *p.PhotoUpdatedAt
+		}
+	}
+	return snapshot
 }
 
 func cloneMap(in map[string]any) map[string]any {

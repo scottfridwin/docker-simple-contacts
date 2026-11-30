@@ -71,6 +71,35 @@ func (h *personHandler) get(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, p)
 }
 
+func (h *personHandler) photo(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	data, mimeType, _, _, err := h.svc.GetPhoto(r.Context(), id)
+	if errors.Is(err, person.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "person not found", nil)
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to fetch person photo", nil)
+		return
+	}
+	if len(data) == 0 {
+		writeError(w, http.StatusNotFound, "photo_not_found", "person photo not found", nil)
+		return
+	}
+	if mimeType == "" {
+		mimeType = http.DetectContentType(data)
+	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	// #nosec G705 -- photo bytes are served only with an allow-listed image MIME type.
+	_, _ = w.Write(data)
+}
+
 func (h *personHandler) list(w http.ResponseWriter, r *http.Request) {
 	params := parseListParams(r)
 	persons, total, err := h.svc.List(r.Context(), params)

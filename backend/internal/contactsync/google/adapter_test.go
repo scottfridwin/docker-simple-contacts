@@ -117,6 +117,80 @@ func TestReconcileMembershipsClearsAllLabelsViaModifyNotUpdateContact(t *testing
 	}
 }
 
+func TestToProviderRecordMapsGooglePhoto(t *testing.T) {
+	updatedAt := time.Now().UTC()
+	record := toProviderRecord(googlePerson{
+		ResourceName: "people/photo",
+		Metadata:     googleMetadata{Sources: []googleSource{{UpdateTime: updatedAt.Format(time.RFC3339Nano)}}},
+		Photos:       []googlePhoto{{URL: "https://photos.example/contact.jpg", Default: true}},
+	}, nil)
+	field, ok := record.Record.Fields["photo"]
+	if !ok || !field.IsSet {
+		t.Fatal("photo field missing or not set")
+	}
+	if field.Value != "https://photos.example/contact.jpg" {
+		t.Fatalf("photo value = %#v", field.Value)
+	}
+}
+
+func TestToProviderRecordMapsMissingGooglePhoto(t *testing.T) {
+	record := toProviderRecord(googlePerson{ResourceName: "people/no-photo"}, nil)
+	field, ok := record.Record.Fields["photo"]
+	if !ok || !field.IsSet {
+		t.Fatal("photo field missing or not set")
+	}
+	if field.Value != nil {
+		t.Fatalf("photo value = %#v, want nil", field.Value)
+	}
+}
+
+func TestReconcilePhotoPayloadUpdateAndDelete(t *testing.T) {
+	var updateCalls, deleteCalls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, ":updateContactPhoto"):
+			updateCalls++
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode photo body: %v", err)
+			}
+			if body["photoBytes"] == "" {
+				t.Fatal("photoBytes missing")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"resourceName": "people/1"})
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, ":deleteContactPhoto"):
+			deleteCalls++
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected photo request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	adapter := &Adapter{cfg: Config{PeopleBaseURL: server.URL}, http: http.DefaultClient, logger: slog.Default()}
+	session := contactsync.AuthSession{AccessToken: "token"}
+	err := adapter.reconcilePhotoPayload(context.Background(), session, "people/1", contactsync.Record{
+		Fields: map[string]contactsync.FieldState{
+			"photo": {IsSet: true, Value: &contactsync.Photo{Data: []byte("png"), MIMEType: "image/png"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("photo update: %v", err)
+	}
+	err = adapter.reconcilePhotoPayload(context.Background(), session, "people/1", contactsync.Record{
+		Fields: map[string]contactsync.FieldState{
+			"photo": {IsSet: true, Value: nil},
+		},
+	})
+	if err != nil {
+		t.Fatalf("photo delete: %v", err)
+	}
+	if updateCalls != 1 || deleteCalls != 1 {
+		t.Fatalf("update/delete calls = %d/%d, want 1/1", updateCalls, deleteCalls)
+	}
+}
+
 func TestPersonToRecordUsesProvidedExternalID(t *testing.T) {
 	p := person.Person{
 		ID:        uuid.New(),

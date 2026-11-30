@@ -42,6 +42,15 @@ type Organization struct {
 	Department string `json:"department,omitempty"`
 }
 
+// Photo contains the canonical contact image stored locally. It is exported
+// as provider-neutral sync field data and persisted in PostgreSQL.
+type Photo struct {
+	Data      []byte
+	MIMEType  string
+	SHA256    string
+	UpdatedAt time.Time
+}
+
 // PersonSnapshot is the provider-neutral shape used by the sync core.
 type PersonSnapshot struct {
 	ID           uuid.UUID      `json:"id"`
@@ -61,6 +70,7 @@ type PersonSnapshot struct {
 	CustomFields map[string]any `json:"custom_fields"`
 	Labels       []string       `json:"labels"`
 	IsFavorite   bool           `json:"is_favorite"`
+	Photo        *Photo         `json:"photo,omitempty"`
 	DeletedAt    *time.Time     `json:"deleted_at,omitempty"`
 	CreatedAt    time.Time      `json:"created_at"`
 	UpdatedAt    time.Time      `json:"updated_at"`

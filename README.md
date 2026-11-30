@@ -300,6 +300,11 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
 - OpenAPI specification: [api/openapi.yaml](api/openapi.yaml) (validated in CI).
 
 Google callback behavior:
+- Contact photos imported from Google are stored in PostgreSQL and mirrored
+  to every connected Google account in the existing mirror-all sync model.
+  Read the photo with `GET /api/v1/persons/{id}/photo`; photo management is
+  currently performed in Google Contacts and the local app does not upload or
+  replace photos yet.
 - Browser callback requests receive a human-friendly completion page and popup
   close flow.
 - API clients requesting JSON receive JSON account data.
