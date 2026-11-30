@@ -441,6 +441,30 @@ func (a *Adapter) updateContact(ctx context.Context, accessToken string, record 
 	return updated, nil
 }
 
+func (a *Adapter) tagImportedContact(ctx context.Context, session contactsync.AuthSession, remoteID string, personID uuid.UUID) error {
+	if a.cfg.DryRun {
+		a.logger.Info("dry run: skipping google import tag", "external_id", remoteID)
+		return nil
+	}
+	current, err := a.getContact(ctx, session.AccessToken, remoteID)
+	if err != nil {
+		return fmt.Errorf("fetching google contact for import tag: %w", err)
+	}
+	fields := make([]googleUserDefined, 0, len(current.UserDefined)+1)
+	for _, field := range current.UserDefined {
+		if field.Key != localIDUserDefinedKey {
+			fields = append(fields, field)
+		}
+	}
+	fields = append(fields, googleUserDefined{Key: localIDUserDefinedKey, Value: personID.String()})
+	payload := googlePerson{ETag: current.ETag, UserDefined: fields}
+	var updated googlePerson
+	if err := a.patchJSON(ctx, session.AccessToken, "/"+remoteID+":updateContact?updatePersonFields=userDefined", payload, &updated); err != nil {
+		return fmt.Errorf("tagging imported google contact: %w", err)
+	}
+	return nil
+}
+
 // DeleteRecord deletes one remote Google contact.
 func (a *Adapter) DeleteRecord(ctx context.Context, session contactsync.AuthSession, remoteID string) error {
 	if strings.TrimSpace(remoteID) == "" {
@@ -1159,14 +1183,11 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 		if err := a.reconcileRemotePhoto(ctx, session, created.ID, remote); err != nil {
 			a.logger.Warn("failed to store google photo for newly created person", "person_id", created.ID, "error", err)
 		}
-		record := a.attachRelationsForExport(ctx, created.ID, created.UpdatedAt, personToRecord(*created, remote.Record.ExternalID))
-		record = a.attachPhotoForExport(ctx, created.ID, record)
-		out, upsertErr := a.UpsertRecord(ctx, session, record)
-		if upsertErr != nil {
-			a.logger.Error("google sync mergeRemoteRecord: failed to push newly-created person back to google, it will remain unlinked", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", created.ID, "error", upsertErr)
-			return upsertErr
+		if err := a.tagImportedContact(ctx, session, remote.Record.ExternalID, created.ID); err != nil {
+			a.logger.Error("google sync mergeRemoteRecord: failed to tag newly-created person, it will remain unlinked", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", created.ID, "error", err)
+			return err
 		}
-		a.linkRecord(ctx, accountID, created.ID, out.Record.ExternalID)
+		a.linkRecord(ctx, accountID, created.ID, remote.Record.ExternalID)
 		return nil
 	}
 
@@ -1192,13 +1213,10 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 		if err := a.reconcileRemotePhoto(ctx, session, created.ID, remote); err != nil {
 			a.logger.Warn("failed to store google photo for recreated person", "person_id", created.ID, "error", err)
 		}
-		record := a.attachRelationsForExport(ctx, created.ID, created.UpdatedAt, personToRecord(*created, remote.Record.ExternalID))
-		record = a.attachPhotoForExport(ctx, created.ID, record)
-		out, upsertErr := a.UpsertRecord(ctx, session, record)
-		if upsertErr != nil {
-			return upsertErr
+		if err := a.tagImportedContact(ctx, session, remote.Record.ExternalID, created.ID); err != nil {
+			return err
 		}
-		a.linkRecord(ctx, accountID, created.ID, out.Record.ExternalID)
+		a.linkRecord(ctx, accountID, created.ID, remote.Record.ExternalID)
 		return nil
 	}
 

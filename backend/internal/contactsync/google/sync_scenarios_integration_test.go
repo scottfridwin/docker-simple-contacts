@@ -89,6 +89,78 @@ type scenario struct {
 	account  contactsync.Account
 }
 
+func TestScenario_ImportPreservesGoogleRelationships(t *testing.T) {
+	for _, staleTag := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stale_tag_%t", staleTag), func(t *testing.T) {
+			sc := newScenario(t)
+			remote := googlePerson{
+				Names:       []googleName{{GivenName: "Mary", FamilyName: "Jackson"}},
+				Relations:   []googleRelation{{Type: "sibling", Person: "Katherine Johnson"}},
+				UserDefined: []googleUserDefined{{Key: "hobby", Value: "math"}},
+			}
+			if staleTag {
+				remote.UserDefined = append(remote.UserDefined, googleUserDefined{Key: localIDUserDefinedKey, Value: uuid.NewString()})
+			}
+			id := sc.server.seed(remote)
+			remote, _ = sc.server.get(id)
+			var pending []pendingRelationship
+			session := contactsync.AuthSession{AccessToken: "test-access-token"}
+			if err := sc.adapter.mergeRemoteRecord(sc.ctx, sc.account.ID, session, toProviderRecord(remote, nil), &pending); err != nil {
+				t.Fatal(err)
+			}
+			if len(pending) != 1 {
+				t.Fatalf("pending relationships = %+v", pending)
+			}
+			personID := pending[0].PersonID
+			t.Cleanup(func() { _, _ = sc.pool.Exec(context.Background(), "DELETE FROM persons WHERE id = $1", personID) })
+			written, _ := sc.server.get(id)
+			if len(written.Relations) != 1 || written.Relations[0] != remote.Relations[0] {
+				t.Fatalf("Google relationships after tagging = %+v", written.Relations)
+			}
+			tags := map[string]string{}
+			for _, field := range written.UserDefined {
+				tags[field.Key] = field.Value
+			}
+			if tags[localIDUserDefinedKey] != personID.String() || tags["hobby"] != "math" {
+				t.Fatalf("Google user-defined fields after tagging = %+v", written.UserDefined)
+			}
+			if _, err := sc.links.Get(sc.ctx, sc.account.ID, personID); err != nil {
+				t.Fatalf("imported contact not linked: %v", err)
+			}
+			sc.adapter.reconcileRelationships(sc.ctx, personID, pending[0].Fields)
+			relations, err := sc.people.ListRelationships(sc.ctx, personID)
+			if err != nil || len(relations) != 1 || relations[0].RelatedPersonName != "Katherine Johnson" {
+				t.Fatalf("local relationships = %+v, err=%v", relations, err)
+			}
+		})
+	}
+}
+
+func TestScenario_FullSyncImportsGoogleRelationships(t *testing.T) {
+	sc := newScenario(t)
+	id := sc.server.seed(googlePerson{
+		Names:     []googleName{{GivenName: "Mary", FamilyName: "Jackson"}},
+		Relations: []googleRelation{{Type: "sibling", Person: "Katherine Johnson"}},
+	})
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	people, _, err := sc.people.List(sc.ctx, person.ListParams{Page: 1, PageSize: 100})
+	if err != nil || len(people) != 1 {
+		t.Fatalf("imported contacts = %d, err=%v", len(people), err)
+	}
+	personID := people[0].ID
+	t.Cleanup(func() { _, _ = sc.pool.Exec(context.Background(), "DELETE FROM persons WHERE id = $1", personID) })
+	relations, err := sc.people.ListRelationships(sc.ctx, personID)
+	if err != nil || len(relations) != 1 || relations[0].RelatedPersonName != "Katherine Johnson" {
+		t.Fatalf("local relationships = %+v, err=%v", relations, err)
+	}
+	remote, _ := sc.server.get(id)
+	if len(remote.Relations) != 1 || remote.Relations[0].Person != "Katherine Johnson" {
+		t.Fatalf("Google relationships = %+v", remote.Relations)
+	}
+}
+
 func newScenario(t *testing.T) *scenario {
 	t.Helper()
 	pool := newTestPool(t)

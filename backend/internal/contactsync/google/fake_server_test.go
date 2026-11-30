@@ -384,6 +384,12 @@ func (s *fakeGoogleServer) handleUpdate(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if r.URL.Query().Get("updatePersonFields") == "userDefined" {
+		existing.UserDefined = p.UserDefined
+		name := s.storeLocked(existing, time.Now().UTC())
+		writeJSON(w, http.StatusOK, s.withMemberships(s.contacts[name]))
+		return
+	}
 	p.ResourceName = resourceName
 	name := s.storeLocked(&p, time.Now().UTC())
 	writeJSON(w, http.StatusOK, s.withMemberships(s.contacts[name]))

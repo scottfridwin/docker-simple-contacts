@@ -1205,6 +1205,46 @@ func TestUpsertRecordRetriesOnceOnETagConflict(t *testing.T) {
 	}
 }
 
+func TestTagImportedContactDoesNotRetryStaleFieldsOnConflict(t *testing.T) {
+	personID := uuid.New()
+	getCalls, patchCalls := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			getCalls++
+			_ = json.NewEncoder(w).Encode(googlePerson{ETag: "current-etag", UserDefined: []googleUserDefined{
+				{Key: "new-field", Value: "keep"}, {Key: localIDUserDefinedKey, Value: uuid.NewString()},
+			}})
+		case http.MethodPatch:
+			patchCalls++
+			if r.URL.Query().Get("updatePersonFields") != "userDefined" {
+				t.Errorf("update mask = %q", r.URL.RawQuery)
+			}
+			var payload googlePerson
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Error(err)
+				return
+			}
+			if payload.ETag != "current-etag" || len(payload.UserDefined) != 2 ||
+				payload.UserDefined[0] != (googleUserDefined{Key: "new-field", Value: "keep"}) ||
+				payload.UserDefined[1] != (googleUserDefined{Key: localIDUserDefinedKey, Value: personID.String()}) {
+				t.Errorf("tag payload = %+v", payload)
+			}
+			http.Error(w, `{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"Request person.etag is different than the current person.etag."}}`, http.StatusBadRequest)
+		default:
+			t.Errorf("unexpected method %s", r.Method)
+		}
+	}))
+	defer server.Close()
+	adapter := &Adapter{cfg: Config{PeopleBaseURL: server.URL}, http: http.DefaultClient, logger: slog.Default()}
+	if err := adapter.tagImportedContact(context.Background(), contactsync.AuthSession{AccessToken: "token"}, "people/1", personID); err == nil {
+		t.Fatal("expected etag conflict")
+	}
+	if getCalls != 1 || patchCalls != 1 {
+		t.Fatalf("GET calls = %d, PATCH calls = %d, want one each", getCalls, patchCalls)
+	}
+}
+
 // TestUpsertRecordDryRunNeverCallsGoogle guards the dry-run flag: with it
 // enabled, neither a create (empty ExternalID) nor an update (existing
 // ExternalID) may make any HTTP request to Google at all - the server fails
