@@ -416,6 +416,104 @@ func (r *Repository) Ping(ctx context.Context) error {
 	return r.pool.Ping(ctx)
 }
 
+// GetPhoto returns the canonical photo for a Person without exposing it in
+// normal person list payloads.
+func (r *Repository) GetPhoto(ctx context.Context, personID uuid.UUID) ([]byte, string, string, *time.Time, error) {
+	q := `SELECT photo_data, photo_mime_type, photo_sha256, photo_updated_at FROM persons WHERE id = $1 AND deleted_at IS NULL`
+	args := []any{personID}
+	if ownerID, ok := authn.UserID(ctx); ok {
+		q += ` AND (owner_id = $2 OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $2))`
+		args = append(args, ownerID)
+	}
+	var data []byte
+	var mimeType, sha256 *string
+	var updatedAt *time.Time
+	if err := r.pool.QueryRow(ctx, q, args...).Scan(&data, &mimeType, &sha256, &updatedAt); errors.Is(err, pgx.ErrNoRows) {
+		return nil, "", "", nil, ErrNotFound
+	} else if err != nil {
+		return nil, "", "", nil, err
+	}
+	if len(data) == 0 {
+		return nil, "", "", nil, nil
+	}
+	mime := ""
+	if mimeType != nil {
+		mime = *mimeType
+	}
+	hash := ""
+	if sha256 != nil {
+		hash = *sha256
+	}
+	return data, mime, hash, updatedAt, nil
+}
+
+// UpsertPhoto stores or replaces the canonical photo for a Person.
+func (r *Repository) UpsertPhoto(ctx context.Context, personID uuid.UUID, data []byte, mimeType, sha256 string, updatedAt time.Time) error {
+	q := `UPDATE persons SET photo_data = $2, photo_mime_type = $3, photo_sha256 = $4, photo_updated_at = $5,
+	       updated_at = GREATEST(updated_at, $5)
+	       WHERE id = $1 AND deleted_at IS NULL
+	         AND (photo_data IS DISTINCT FROM $2 OR photo_sha256 IS DISTINCT FROM $4 OR photo_mime_type IS DISTINCT FROM $3)`
+	args := []any{personID, data, mimeType, sha256, updatedAt}
+	if ownerID, ok := authn.UserID(ctx); ok {
+		q += ` AND (owner_id = $6 OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $6))`
+		args = append(args, ownerID)
+	}
+	tag, err := r.pool.Exec(ctx, q, args...)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		existsQ := `SELECT EXISTS(SELECT 1 FROM persons WHERE id = $1 AND deleted_at IS NULL`
+		existsArgs := []any{personID}
+		if ownerID, ok := authn.UserID(ctx); ok {
+			existsQ += ` AND (owner_id = $2 OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $2))`
+			existsArgs = append(existsArgs, ownerID)
+		}
+		existsQ += `)`
+		var exists bool
+		if err := r.pool.QueryRow(ctx, existsQ, existsArgs...).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+	}
+	return nil
+}
+
+// DeletePhoto removes the canonical photo for a Person.
+func (r *Repository) DeletePhoto(ctx context.Context, personID uuid.UUID) error {
+	q := `UPDATE persons SET photo_data = NULL, photo_mime_type = NULL, photo_sha256 = NULL, photo_updated_at = NULL,
+	       updated_at = now()
+	       WHERE id = $1 AND deleted_at IS NULL AND photo_data IS NOT NULL`
+	args := []any{personID}
+	if ownerID, ok := authn.UserID(ctx); ok {
+		q += ` AND (owner_id = $2 OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $2))`
+		args = append(args, ownerID)
+	}
+	tag, err := r.pool.Exec(ctx, q, args...)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		existsQ := `SELECT EXISTS(SELECT 1 FROM persons WHERE id = $1 AND deleted_at IS NULL`
+		existsArgs := []any{personID}
+		if ownerID, ok := authn.UserID(ctx); ok {
+			existsQ += ` AND (owner_id = $2 OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $2))`
+			existsArgs = append(existsArgs, ownerID)
+		}
+		existsQ += `)`
+		var exists bool
+		if err := r.pool.QueryRow(ctx, existsQ, existsArgs...).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+	}
+	return nil
+}
+
 type scanner interface {
 	Scan(dest ...any) error
 }

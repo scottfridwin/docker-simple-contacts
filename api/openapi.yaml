@@ -162,6 +162,25 @@ paths:
           description: No Content
         '404':
           $ref: '#/components/responses/NotFound'
+  /persons/{id}/photo:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      summary: Get the locally stored contact photo
+      operationId: getPersonPhoto
+      responses:
+        '200':
+          description: Contact photo
+          content:
+            image/jpeg: {}
+            image/png: {}
+            image/webp: {}
+            image/gif: {}
+        '404':
+          $ref: '#/components/responses/NotFound'
   /persons/{id}/restore:
     parameters:
       - name: id

@@ -349,6 +349,40 @@ func (m *memStore) FindByExactName(_ context.Context, firstName, lastName string
 	return out, nil
 }
 
+func (m *memStore) GetPhoto(_ context.Context, personID uuid.UUID) ([]byte, string, string, *time.Time, error) {
+	p, ok := m.items[personID]
+	if !ok {
+		return nil, "", "", nil, ErrNotFound
+	}
+	return append([]byte(nil), p.PhotoData...), p.PhotoMIMEType, p.PhotoSHA256, p.PhotoUpdatedAt, nil
+}
+
+func (m *memStore) UpsertPhoto(_ context.Context, personID uuid.UUID, data []byte, mimeType, sha256 string, updatedAt time.Time) error {
+	p, ok := m.items[personID]
+	if !ok {
+		return ErrNotFound
+	}
+	p.PhotoData = append([]byte(nil), data...)
+	p.PhotoMIMEType = mimeType
+	p.PhotoSHA256 = sha256
+	p.PhotoUpdatedAt = &updatedAt
+	m.items[personID] = p
+	return nil
+}
+
+func (m *memStore) DeletePhoto(_ context.Context, personID uuid.UUID) error {
+	p, ok := m.items[personID]
+	if !ok {
+		return ErrNotFound
+	}
+	p.PhotoData = nil
+	p.PhotoMIMEType = ""
+	p.PhotoSHA256 = ""
+	p.PhotoUpdatedAt = nil
+	m.items[personID] = p
+	return nil
+}
+
 func (n *memNotifier) RecordChanged(_ context.Context, change contactsync.PersonChange) error {
 	n.events = append(n.events, change)
 	return nil
@@ -1205,6 +1239,199 @@ func TestServiceUpdateRejectsInvalidInput(t *testing.T) {
 
 // TestSnapshotClonesNonEmptyCustomFields guards the non-empty branch of
 // cloneMap (the empty-map branch is already covered by other tests).
+func TestServicePersonPhotoMethods(t *testing.T) {
+	store := newMemStore()
+	svc := NewService(store)
+	ctx := context.Background()
+	p, _, err := svc.Create(ctx, CreateInput{FirstName: "Ada", LastName: "Lovelace"})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	updatedAt := time.Now().UTC()
+	if err := svc.UpsertPhoto(ctx, p.ID, []byte("png"), "image/png", "hash", updatedAt); err != nil {
+		t.Fatalf("UpsertPhoto: %v", err)
+	}
+	data, mime, hash, gotUpdatedAt, err := svc.GetPhoto(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("GetPhoto: %v", err)
+	}
+	if string(data) != "png" || mime != "image/png" || hash != "hash" || gotUpdatedAt == nil {
+		t.Fatalf("GetPhoto returned data=%q mime=%q hash=%q updated=%v", data, mime, hash, gotUpdatedAt)
+	}
+	if err := svc.DeletePhoto(ctx, p.ID); err != nil {
+		t.Fatalf("DeletePhoto: %v", err)
+	}
+	data, _, _, _, err = svc.GetPhoto(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("GetPhoto after delete: %v", err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("photo data after delete = %q, want empty", data)
+	}
+}
+
+func TestApplyUpdateCoversOptionalAndEmptyFields(t *testing.T) {
+	nickname := "Ada"
+	pronouns := "she/her"
+	birthdate := "1815-12-10"
+	favorite := true
+	firstName := "Augusta"
+	lastName := "King"
+	p := &Person{FirstName: "Ada", LastName: "Lovelace", MiddleNames: []string{"Byron"}}
+	applyUpdate(p, UpdateInput{
+		FirstName: &firstName, FirstNameSet: true,
+		LastName: &lastName, LastNameSet: true,
+		MiddleNamesSet: true,
+		Nickname:       &nickname, NicknameSet: true,
+		Pronouns: &pronouns, PronounsSet: true,
+		Birthdate: &birthdate, BirthdateSet: true,
+		PhoneNumbersSet: true,
+		EmailsSet:       true,
+		AddressesSet:    true,
+		OrganizationSet: true,
+		NotesSet:        true,
+		CustomFieldsSet: true,
+		LabelsSet:       true,
+		IsFavorite:      &favorite, IsFavoriteSet: true,
+	})
+	if p.DisplayName != "Augusta King" || p.Nickname == nil || p.Pronouns == nil ||
+		p.Birthdate == nil || p.IsFavorite != true || len(p.MiddleNames) != 0 ||
+		p.CustomFields == nil || p.Labels == nil {
+		t.Fatalf("unexpected updated person: %+v", p)
+	}
+
+	middle := []string{"Byron"}
+	phones := []contactsync.LabeledValue{{Label: "mobile", Value: "+1555"}}
+	emails := []contactsync.LabeledValue{{Label: "work", Value: "ada@example.com"}}
+	addresses := []contactsync.Address{{Label: "home", City: "London"}}
+	labels := []string{"Friends"}
+	applyUpdate(p, UpdateInput{
+		MiddleNames: &middle, MiddleNamesSet: true,
+		PhoneNumbers: &phones, PhoneNumbersSet: true,
+		Emails: &emails, EmailsSet: true,
+		Addresses: &addresses, AddressesSet: true,
+		CustomFields: map[string]any{"key": "value"}, CustomFieldsSet: true,
+		Labels: &labels, LabelsSet: true,
+	})
+	if len(p.MiddleNames) != 1 || len(p.PhoneNumbers) != 1 || len(p.Emails) != 1 ||
+		len(p.Addresses) != 1 || len(p.Labels) != 1 || p.CustomFields["key"] != "value" {
+		t.Fatalf("unexpected filled update: %+v", p)
+	}
+}
+
+func TestCreateValidationCoversLimits(t *testing.T) {
+	middle := make([]string, MaxMiddleNames+1)
+	phones := make([]contactsync.LabeledValue, MaxPhoneNumbers+1)
+	emails := []contactsync.LabeledValue{{Label: "work", Value: "not-an-email"}}
+	addresses := make([]contactsync.Address, MaxAddresses+1)
+	labels := make([]string, MaxPersonLabels+1)
+	for i := range labels {
+		labels[i] = strings.Repeat("x", MaxPersonLabelLength+1)
+	}
+	custom := map[string]any{"": "bad"}
+	in := CreateInput{
+		FirstName:    strings.Repeat("x", MaxNameLength+1),
+		LastName:     "",
+		MiddleNames:  middle,
+		Nickname:     stringPtrForTest(strings.Repeat("x", MaxNameLength+1)),
+		Pronouns:     stringPtrForTest("ok"),
+		Birthdate:    stringPtrForTest("not-a-date"),
+		PhoneNumbers: phones,
+		Emails:       emails,
+		Addresses:    addresses,
+		Organization: &contactsync.Organization{Name: strings.Repeat("x", MaxOrgFieldLength+1)},
+		Notes:        stringPtrForTest(strings.Repeat("x", MaxNotesLength+1)),
+		CustomFields: custom,
+		Labels:       labels,
+	}
+	errs := ValidateCreate(in)
+	if !errs.HasErrors() || len(errs) < 10 {
+		t.Fatalf("ValidateCreate errors = %+v, want broad validation failures", errs)
+	}
+}
+
+func TestPersonSnapshotAndUpdateHelpers(t *testing.T) {
+	p := Person{
+		ID:           uuid.New(),
+		FirstName:    "Ada",
+		MiddleNames:  []string{"Byron", "King"},
+		LastName:     "Lovelace",
+		CustomFields: map[string]any{"a": "b", "n": float64(42)},
+	}
+	if got := DeriveDisplayName(p.FirstName, p.MiddleNames, p.LastName); got != "Ada Byron King Lovelace" {
+		t.Fatalf("DeriveDisplayName = %q", got)
+	}
+	snapshot := p.Snapshot(nil)
+	if snapshot.Photo != nil || snapshot.CustomFields["n"] != float64(42) {
+		t.Fatalf("unexpected snapshot: %+v", snapshot)
+	}
+	cloned := cloneMap(nil)
+	if cloned == nil || len(cloned) != 0 {
+		t.Fatalf("cloneMap(nil) = %#v", cloned)
+	}
+	if timePtr(time.Now()) == nil {
+		t.Fatal("timePtr returned nil")
+	}
+}
+
+func TestPersonPhotoSnapshotAndSliceNormalization(t *testing.T) {
+	updatedAt := time.Now().UTC()
+	p := Person{
+		ID:             uuid.New(),
+		FirstName:      "Ada",
+		LastName:       "Lovelace",
+		PhotoData:      []byte("png"),
+		PhotoMIMEType:  "image/png",
+		PhotoSHA256:    "hash",
+		PhotoUpdatedAt: &updatedAt,
+	}
+	snapshot := p.Snapshot(nil)
+	if snapshot.Photo == nil || snapshot.Photo.SHA256 != "hash" || snapshot.Photo.MIMEType != "image/png" {
+		t.Fatalf("snapshot photo = %+v", snapshot.Photo)
+	}
+
+	normalizePersonSlices(&p)
+	if p.MiddleNames == nil || p.Emails == nil || p.PhoneNumbers == nil || p.Addresses == nil || p.Labels == nil {
+		t.Fatalf("normalizePersonSlices left nil slices: %+v", p)
+	}
+
+	ownerID := uuid.New()
+	viewerID := uuid.New()
+	p.OwnerID = &ownerID
+	p.OwnerDisplayName = stringPtrForTest("Owner")
+	applyOwnership(&p, ownerID, true)
+	if !p.IsOwner || p.OwnerDisplayName != nil {
+		t.Fatalf("owner applicability = isOwner:%v display:%v", p.IsOwner, p.OwnerDisplayName)
+	}
+	p.OwnerDisplayName = stringPtrForTest("Owner")
+	applyOwnership(&p, viewerID, true)
+	if p.IsOwner || p.OwnerDisplayName == nil {
+		t.Fatalf("shared applicability = isOwner:%v display:%v", p.IsOwner, p.OwnerDisplayName)
+	}
+	applyOwnership(&p, viewerID, false)
+	if !p.IsOwner || p.OwnerDisplayName != nil {
+		t.Fatalf("legacy applicability = isOwner:%v display:%v", p.IsOwner, p.OwnerDisplayName)
+	}
+}
+
+func stringPtrForTest(v string) *string {
+	return &v
+}
+
+func TestServicePersonPhotoMissingPerson(t *testing.T) {
+	svc := NewService(newMemStore())
+	missing := uuid.New()
+	if err := svc.UpsertPhoto(context.Background(), missing, []byte("png"), "image/png", "hash", time.Now()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpsertPhoto missing = %v, want ErrNotFound", err)
+	}
+	if err := svc.DeletePhoto(context.Background(), missing); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeletePhoto missing = %v, want ErrNotFound", err)
+	}
+	if _, _, _, _, err := svc.GetPhoto(context.Background(), missing); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetPhoto missing = %v, want ErrNotFound", err)
+	}
+}
+
 func TestSnapshotClonesNonEmptyCustomFields(t *testing.T) {
 	p := Person{CustomFields: map[string]any{"a": "b"}}
 	snap := p.Snapshot(nil)

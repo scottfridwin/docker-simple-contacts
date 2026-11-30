@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -166,6 +167,90 @@ func TestGoogleOAuthCallbackStaleSessionReturns401(t *testing.T) {
 
 	if cbRec.Code != http.StatusUnauthorized {
 		t.Fatalf("callback status = %d, want 401, body=%s", cbRec.Code, cbRec.Body.String())
+	}
+}
+
+func TestGoogleOAuthBeginAdapterError(t *testing.T) {
+	adapter := &fakeGoogleAdapter{beginErr: errors.New("google unavailable")}
+	h := testSyncGoogleRouter(adapter)
+	rec := doJSON(t, h, http.MethodGet, "/api/v1/sync/google/begin", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGoogleOAuthCallbackCompleteError(t *testing.T) {
+	adapter := &fakeGoogleAdapter{completeErr: errors.New("exchange failed")}
+	h := testSyncGoogleRouter(adapter)
+	begin := doJSON(t, h, http.MethodGet, "/api/v1/sync/google/begin", nil)
+	cookies := begin.Result().Cookies()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/sync/google/callback?state="+jsonBeginState(t, begin)+"&code=bad", nil)
+	req.AddCookie(cookies[0])
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func jsonBeginState(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var payload googleBeginResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	return payload.State
+}
+
+func TestGoogleOAuthCallbackMissingCookie(t *testing.T) {
+	adapter := &fakeGoogleAdapter{}
+	h := testSyncGoogleRouter(adapter)
+	rec := doJSON(t, h, http.MethodGet, "/api/v1/sync/google/callback?state=abc&code=valid", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGoogleOAuthCallbackStateMismatch(t *testing.T) {
+	adapter := &fakeGoogleAdapter{}
+	h := testSyncGoogleRouter(adapter)
+	begin := doJSON(t, h, http.MethodGet, "/api/v1/sync/google/begin", nil)
+	cookies := begin.Result().Cookies()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/sync/google/callback?state=wrong&code=valid", nil)
+	req.AddCookie(cookies[0])
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGoogleOAuthUpsertValidationAndStaleError(t *testing.T) {
+	store := newFakeSyncAccountStore()
+	handler := &googleOAuthHandler{repo: store, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/sync/google/callback", nil)
+	if _, err := handler.upsertGoogleAccount(req, contactsync.AuthSession{}); err == nil {
+		t.Fatal("missing access token did not fail")
+	}
+	if _, err := handler.upsertGoogleAccount(req, contactsync.AuthSession{AccessToken: "token"}); err == nil {
+		t.Fatal("missing provider account id did not fail")
+	}
+	account, err := asStaleSessionErr(&contactsync.Account{}, &pgconn.PgError{Code: "23503", ConstraintName: "sync_accounts_owner_id_fkey"})
+	if account != nil || !errors.Is(err, errStaleSession) {
+		t.Fatalf("asStaleSessionErr = account:%v err:%v", account, err)
+	}
+}
+
+func TestOAuthStateHelpers(t *testing.T) {
+	state, err := randomStateToken()
+	if err != nil || len(state) < 32 {
+		t.Fatalf("randomStateToken = %q, err=%v", state, err)
+	}
+	if !secureStateEqual(state, state) {
+		t.Fatal("equal state strings did not compare equal")
+	}
+	if secureStateEqual(state, "different") {
+		t.Fatal("different state strings compared equal")
 	}
 }
 

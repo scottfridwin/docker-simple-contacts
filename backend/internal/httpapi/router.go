@@ -61,6 +61,7 @@ func NewRouter(logger *slog.Logger, svc *person.Service, ready pinger, syncRepo 
 			p.Post("/{id}/restore", h.restore)
 			p.Delete("/{id}/permanent", h.permanentDelete)
 			p.Get("/{id}", h.get)
+			p.Get("/{id}/photo", h.photo)
 			p.Patch("/{id}", h.update)
 			p.Delete("/{id}", h.delete)
 			p.Get("/{id}/relationships", relHandler.list)
