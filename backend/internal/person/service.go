@@ -291,6 +291,9 @@ func (s *Service) DeleteRelationship(ctx context.Context, personID, relationship
 // given set. Used by sync adapters to reconcile relationships pulled from an
 // external provider on each sync.
 func (s *Service) ReplaceRelationships(ctx context.Context, personID uuid.UUID, desired []RelationshipInput) error {
+	if _, err := s.repo.GetByID(ctx, personID); err != nil {
+		return err
+	}
 	return s.repo.ReplaceRelationships(ctx, personID, desired)
 }
 

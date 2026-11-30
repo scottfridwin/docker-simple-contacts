@@ -1010,6 +1010,9 @@ func TestServiceRelationshipSymmetricTypesInvertToSameType(t *testing.T) {
 func TestServiceReplaceRelationshipsAndFindByDisplayName(t *testing.T) {
 	svc := NewService(newMemStore())
 	ctx := context.Background()
+	if err := svc.ReplaceRelationships(ctx, uuid.New(), nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("replacing relationships for a missing person: %v", err)
+	}
 	a, _, _ := svc.Create(ctx, CreateInput{FirstName: "A", LastName: "One"})
 	b, _, _ := svc.Create(ctx, CreateInput{FirstName: "B", LastName: "Two"})
 
@@ -1126,6 +1129,13 @@ func TestServiceCreateShare(t *testing.T) {
 	}
 	if shares, err := svc.ListShares(ctx, a.ID); err != nil || len(shares) != 0 {
 		t.Fatalf("ListShares after delete = %+v, err=%v", shares, err)
+	}
+}
+
+func TestRepositoryCreateShareRejectsBlankRecipient(t *testing.T) {
+	repo := NewRepository(nil)
+	if _, err := repo.CreateShare(context.Background(), uuid.New(), "  "); !errors.Is(err, ErrShareUserNotFound) {
+		t.Fatalf("blank recipient: got %v, want ErrShareUserNotFound", err)
 	}
 }
 

@@ -249,6 +249,8 @@ account also removes their share on the next sync, without
 deleting the owner's contact or Google copy. The recipient's sync links are
 removed; copies in any other connected Google accounts are not deleted.
 A later import of one of those copies can create a separate contact.
+When the owner revokes a share, the recipient's sync links are removed without
+deleting the recipient's existing Google copies.
 A single contact can be shared with at most 50 accounts, and can
 have at most 50 relationships recorded from its own perspective. Manage
 shares via `GET/POST /persons/{id}/shares`, `DELETE
