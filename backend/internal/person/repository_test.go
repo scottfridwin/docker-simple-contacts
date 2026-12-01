@@ -212,7 +212,7 @@ func TestRenameRelationshipChangesAreAtomic(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			personRow := relationshipPersonRow(id, owner)
 			tx := &relationshipTxStub{
-				rows: []pgx.Row{scanStub{values: []any{tc.previous}}, scanStub{values: personRow.values[:20]}},
+				rows: []pgx.Row{scanStub{values: []any{tc.previous, true}}, scanStub{values: personRow.values[:20]}},
 				queryResults: []pgx.Rows{
 					&relationshipRowsStub{records: []scanStub{{values: []any{related}}}},
 					&relationshipRowsStub{records: []scanStub{relationshipPersonRow(related, owner)}},

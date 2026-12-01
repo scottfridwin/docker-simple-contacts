@@ -648,6 +648,82 @@ func TestRepositoryRelationshipCap(t *testing.T) {
 	}
 }
 
+func TestSharedFavoritesArePerViewer(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+	repo := NewRepository(pool)
+	svc := NewService(repo)
+	owner := createTestUser(t, ctx, pool, "favorites-owner")
+	recipient := createTestUser(t, ctx, pool, "favorites-recipient")
+	other := createTestUser(t, ctx, pool, "favorites-other")
+	ownerCtx := authn.WithUserID(ctx, owner)
+	recipientCtx := authn.WithUserID(ctx, recipient)
+	otherCtx := authn.WithUserID(ctx, other)
+	created, validation, err := svc.Create(ownerCtx, CreateInput{FirstName: "Shared", IsFavorite: true})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("create: %v %v", validation, err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM persons WHERE id = $1", created.ID) })
+	share, err := repo.CreateShare(ownerCtx, created.ID, "favorites-recipient@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateShare(ownerCtx, created.ID, "favorites-other@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(ctx context.Context, want bool) {
+		t.Helper()
+		p, err := svc.Get(ctx, created.ID)
+		if err != nil || p.IsFavorite != want {
+			t.Fatalf("get favorite = %+v, err=%v, want %v", p, err, want)
+		}
+		rows, total, err := svc.List(ctx, ListParams{Page: 1, PageSize: 25, Favorite: &want})
+		if err != nil || total != 1 || len(rows) != 1 || rows[0].ID != created.ID || rows[0].IsFavorite != want {
+			t.Fatalf("favorite filter %v: rows=%+v total=%d err=%v", want, rows, total, err)
+		}
+	}
+	check(ownerCtx, true)
+	check(recipientCtx, false)
+	check(otherCtx, false)
+	notes := "shared edit"
+	updated, validation, err := svc.Update(recipientCtx, created.ID, UpdateInput{Notes: &notes, NotesSet: true})
+	if err != nil || validation.HasErrors() || updated.IsFavorite {
+		t.Fatalf("recipient edit: %+v %v %v", updated, validation, err)
+	}
+	check(ownerCtx, true)
+	check(recipientCtx, false)
+	favorite := true
+	updated, validation, err = svc.Update(recipientCtx, created.ID, UpdateInput{IsFavorite: &favorite, IsFavoriteSet: true})
+	if err != nil || validation.HasErrors() || !updated.IsFavorite {
+		t.Fatalf("recipient favorite: %+v %v %v", updated, validation, err)
+	}
+	check(ownerCtx, true)
+	check(recipientCtx, true)
+	check(otherCtx, false)
+	favorite = false
+	updated, validation, err = svc.Update(ownerCtx, created.ID, UpdateInput{IsFavorite: &favorite, IsFavoriteSet: true})
+	if err != nil || validation.HasErrors() || updated.IsFavorite {
+		t.Fatalf("owner unfavorite: %+v %v %v", updated, validation, err)
+	}
+	check(ownerCtx, false)
+	check(recipientCtx, true)
+	check(otherCtx, false)
+	notes = "second shared edit"
+	updated, validation, err = svc.Update(recipientCtx, created.ID, UpdateInput{Notes: &notes, NotesSet: true})
+	if err != nil || validation.HasErrors() || !updated.IsFavorite {
+		t.Fatalf("recipient edit: %+v %v %v", updated, validation, err)
+	}
+	check(ownerCtx, false)
+	check(recipientCtx, true)
+	if err := repo.DeleteShare(ownerCtx, created.ID, share.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateShare(ownerCtx, created.ID, "favorites-recipient@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	check(recipientCtx, false)
+}
+
 // TestRepositorySharing is the security-critical guard for cross-account
 // contact sharing: a share grants exactly the recipient view+edit access to
 // the base Person record, an unrelated third account must never see it, and

@@ -57,7 +57,7 @@ paths:
           schema: { type: string }
         - name: favorite
           in: query
-          description: Filter to only (true) or exclude (false) favorited contacts.
+          description: Filter by the current account's favorite status.
           schema: { type: boolean }
       responses:
         '200':
@@ -558,7 +558,9 @@ components:
           type: array
           maxItems: 25
           items: { type: string, maxLength: 64 }
-        is_favorite: { type: boolean }
+        is_favorite:
+          type: boolean
+          description: The current account's favorite status for this contact.
         is_owner: { type: boolean, readOnly: true }
         owner_display_name: { type: string, nullable: true, readOnly: true }
         created_at: { type: string, format: date-time }
@@ -598,7 +600,10 @@ components:
           type: array
           maxItems: 25
           items: { type: string, maxLength: 64 }
-        is_favorite: { type: boolean, default: false }
+        is_favorite:
+          type: boolean
+          default: false
+          description: The creating account's favorite status.
     UpdatePersonInput:
       type: object
       description: The resulting contact must have a non-blank first_name or organization.name.
@@ -633,7 +638,9 @@ components:
           type: array
           maxItems: 25
           items: { type: string, maxLength: 64 }
-        is_favorite: { type: boolean }
+        is_favorite:
+          type: boolean
+          description: Sets only the current account's favorite status.
         updated_at:
           type: string
           format: date-time

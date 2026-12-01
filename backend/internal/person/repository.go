@@ -137,7 +137,8 @@ func (r *Repository) GetAccessible(ctx context.Context, id uuid.UUID) (*Person, 
 		return r.GetByID(ctx, id)
 	}
 	const q = `
-		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
+		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields,
+		       CASE WHEN owner_id = $2 THEN is_favorite ELSE (SELECT ps.is_favorite FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $2) END, labels,
 		       created_at, updated_at, deleted_at, owner_id,
 		       (SELECT display_name FROM users WHERE id = persons.owner_id) AS owner_display_name
 		FROM persons
@@ -179,10 +180,12 @@ func (r *Repository) List(ctx context.Context, params ListParams) ([]Person, int
 	args := []any{}
 	idx := 1
 	viewerID, viewerOK := authn.UserID(ctx)
+	favoriteExpr := "is_favorite"
 	if viewerOK {
 		where = append(where, fmt.Sprintf("(owner_id = $%d OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $%d))", idx, idx))
 		args = append(args, viewerID)
 		idx++
+		favoriteExpr = "CASE WHEN owner_id = $1 THEN is_favorite ELSE (SELECT ps.is_favorite FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $1) END"
 	}
 
 	if params.FirstName != "" {
@@ -198,7 +201,7 @@ func (r *Repository) List(ctx context.Context, params ListParams) ([]Person, int
 	}
 
 	if params.Favorite != nil {
-		where = append(where, fmt.Sprintf("is_favorite = $%d", idx))
+		where = append(where, fmt.Sprintf("(%s) = $%d", favoriteExpr, idx))
 		args = append(args, *params.Favorite)
 		idx++
 	}
@@ -217,13 +220,13 @@ func (r *Repository) List(ctx context.Context, params ListParams) ([]Person, int
 
 	// Secondary sort on id keeps ordering deterministic across pages.
 	listQ := fmt.Sprintf(`
-		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
+		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, %s, labels,
 		       created_at, updated_at, deleted_at, owner_id,
 		       (SELECT display_name FROM users WHERE id = persons.owner_id) AS owner_display_name
 		FROM persons
 		WHERE %s
 		ORDER BY %s
-		LIMIT $%d OFFSET $%d`, whereClause, orderBy, idx, idx+1)
+		LIMIT $%d OFFSET $%d`, favoriteExpr, whereClause, orderBy, idx, idx+1)
 	args = append(args, limit, offset)
 
 	rows, err := r.pool.Query(ctx, listQ, args...)
@@ -307,15 +310,18 @@ func (r *Repository) Update(ctx context.Context, id uuid.UUID, p *Person) (*Pers
 		return nil, fmt.Errorf("beginning person update: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	lockQuery := `SELECT display_name FROM persons WHERE id = $1 AND deleted_at IS NULL`
+	viewerID, viewerOK := authn.UserID(ctx)
+	lockQuery := `SELECT display_name, true FROM persons WHERE id = $1 AND deleted_at IS NULL`
 	lockArgs := []any{id}
-	if ownerID, ok := authn.UserID(ctx); ok {
+	if viewerOK {
+		lockQuery = `SELECT display_name, COALESCE(owner_id = $2, false) FROM persons WHERE id = $1 AND deleted_at IS NULL`
 		lockQuery += ` AND (owner_id = $2 OR EXISTS (SELECT 1 FROM person_shares WHERE person_id = persons.id AND shared_with_user_id = $2))`
-		lockArgs = append(lockArgs, ownerID)
+		lockArgs = append(lockArgs, viewerID)
 	}
 	lockQuery += ` FOR NO KEY UPDATE`
 	var previousName string
-	if err := tx.QueryRow(ctx, lockQuery, lockArgs...).Scan(&previousName); err != nil {
+	var isOwner bool
+	if err := tx.QueryRow(ctx, lockQuery, lockArgs...).Scan(&previousName, &isOwner); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -325,22 +331,22 @@ func (r *Repository) Update(ctx context.Context, id uuid.UUID, p *Person) (*Pers
 		UPDATE persons
 		SET first_name = $2, middle_names = $3, last_name = $4,
 		    suffix = $5, display_name = $6, nickname = $7, pronouns = $8, birthdate = $9,
-		    emails = $10, phone_numbers = $11, addresses = $12, organization = $13, notes = $14, custom_fields = $15, is_favorite = $16, labels = $17, updated_at = now()
+		    emails = $10, phone_numbers = $11, addresses = $12, organization = $13, notes = $14, custom_fields = $15, is_favorite = CASE WHEN $18 THEN $16 ELSE is_favorite END, labels = $17, updated_at = now()
 		WHERE id = $1 AND deleted_at IS NULL
 		RETURNING id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
 		          created_at, updated_at, deleted_at`
-	args := []any{id, p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels}
+	args := []any{id, p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels, p.FavoriteSet && isOwner}
 	if p.ExpectedUpdatedAt != nil {
-		q = strings.Replace(q, "WHERE id = $1 AND deleted_at IS NULL", "WHERE id = $1 AND deleted_at IS NULL AND updated_at = $18", 1)
+		q = strings.Replace(q, "WHERE id = $1 AND deleted_at IS NULL", "WHERE id = $1 AND deleted_at IS NULL AND updated_at = $19", 1)
 		args = append(args, *p.ExpectedUpdatedAt)
 	}
-	if ownerID, ok := authn.UserID(ctx); ok {
-		ownerPlaceholder := "$18"
+	if viewerOK {
+		ownerPlaceholder := "$19"
 		if p.ExpectedUpdatedAt != nil {
-			ownerPlaceholder = "$19"
+			ownerPlaceholder = "$20"
 		}
 		q = strings.Replace(q, "WHERE id = $1", "WHERE id = $1 AND (owner_id = "+ownerPlaceholder+" OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = "+ownerPlaceholder+"))", 1)
-		args = append(args, ownerID)
+		args = append(args, viewerID)
 	}
 	person, err := scanPerson(tx.QueryRow(ctx, q, args...))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -360,6 +366,23 @@ func (r *Repository) Update(ctx context.Context, id uuid.UUID, p *Person) (*Pers
 	}
 	if err != nil {
 		return nil, err
+	}
+	if viewerOK && !isOwner {
+		if p.FavoriteSet {
+			tag, err := tx.Exec(ctx, `UPDATE person_shares SET is_favorite = $3 WHERE person_id = $1 AND shared_with_user_id = $2`, id, viewerID, p.IsFavorite)
+			if err != nil {
+				return nil, fmt.Errorf("updating shared favorite: %w", err)
+			}
+			if tag.RowsAffected() == 0 {
+				return nil, ErrNotFound
+			}
+		}
+		if err := tx.QueryRow(ctx, `SELECT is_favorite FROM person_shares WHERE person_id = $1 AND shared_with_user_id = $2`, id, viewerID).Scan(&person.IsFavorite); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrNotFound
+			}
+			return nil, fmt.Errorf("reading shared favorite: %w", err)
+		}
 	}
 	if previousName != person.DisplayName {
 		if err := recordRelationshipRename(ctx, tx, id, previousName); err != nil {

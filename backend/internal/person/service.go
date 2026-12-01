@@ -184,6 +184,7 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*Pe
 	if in.ExpectedUpdatedAtSet {
 		current.ExpectedUpdatedAt = in.ExpectedUpdatedAt
 	}
+	current.FavoriteSet = in.IsFavoriteSet && in.IsFavorite != nil
 	updated, err := s.repo.Update(ctx, id, current)
 	if err == nil {
 		// Ownership doesn't change from an edit; carry it over rather than
