@@ -118,8 +118,9 @@ type ListParams struct {
 }
 
 // DeriveDisplayName builds a display name from the name parts when the caller
-// does not supply one. Middle names are joined in order.
-func DeriveDisplayName(firstName string, middleNames []string, lastName string) string {
+// does not supply one. Middle names are joined in order, and a suffix is shown
+// as context when no last name is available.
+func DeriveDisplayName(firstName string, middleNames []string, lastName string, suffix *string) string {
 	parts := make([]string, 0, len(middleNames)+2)
 	if firstName != "" {
 		parts = append(parts, firstName)
@@ -132,7 +133,11 @@ func DeriveDisplayName(firstName string, middleNames []string, lastName string) 
 	if lastName != "" {
 		parts = append(parts, lastName)
 	}
-	return strings.Join(parts, " ")
+	displayName := strings.Join(parts, " ")
+	if lastName == "" && suffix != nil && strings.TrimSpace(*suffix) != "" {
+		displayName += " (" + strings.TrimSpace(*suffix) + ")"
+	}
+	return displayName
 }
 
 // Snapshot converts a Person into a provider-neutral sync snapshot.
