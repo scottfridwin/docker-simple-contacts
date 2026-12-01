@@ -1044,3 +1044,16 @@ a dry-run update returns the record's existing `ExternalID` unchanged.
 - **The OAuth callback page passes account data only inside its `<script>`**
   (where `json.Marshal`'s HTML escaping is sufficient); the old inline `onclick`
   attribute broke on the JSON's quotes.
+- **Name presentation:** nullable `display_name_override` and `annotation` are
+  independent of canonical name fields, each limited to 255 UTF-8 bytes.
+  A non-blank override is presented with the real suffix, then a non-blank
+  annotation in parentheses; otherwise the existing derived name (including
+  its no-last-name suffix behavior) is retained. Empty or whitespace-only
+  input becomes null on create or patch; non-blank values are stored
+  unchanged. PATCH null clears either field and omission preserves it.
+  Name filters also match the override while
+  canonical name sorting and exact-name matching remain unchanged. Existing
+  suffixes are not reclassified or migrated.
+- The `contacts_name_presentation` prefix is reserved for chunked Google
+  `userDefined` name metadata. New custom-field keys with that prefix are
+  rejected; already-existing local keys are retained rather than deleted.

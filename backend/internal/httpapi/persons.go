@@ -300,7 +300,7 @@ func decodeUpdate(w http.ResponseWriter, r *http.Request) (person.UpdateInput, e
 	}
 
 	allowed := map[string]struct{}{
-		"first_name": {}, "middle_names": {}, "last_name": {}, "suffix": {},
+		"first_name": {}, "middle_names": {}, "last_name": {}, "suffix": {}, "display_name_override": {}, "annotation": {},
 		"nickname": {}, "pronouns": {}, "birthdate": {},
 		"emails": {}, "phone_numbers": {}, "addresses": {},
 		"organization": {}, "notes": {}, "custom_fields": {}, "labels": {}, "is_favorite": {},
@@ -330,6 +330,18 @@ func decodeUpdate(w http.ResponseWriter, r *http.Request) (person.UpdateInput, e
 			return person.UpdateInput{}, errors.New("suffix must be a string")
 		}
 		in.SuffixSet = true
+	}
+	if raw, ok := fields["display_name_override"]; ok {
+		if err := json.Unmarshal(raw, &in.DisplayNameOverride); err != nil {
+			return person.UpdateInput{}, errors.New("display_name_override must be a string or null")
+		}
+		in.DisplayNameOverrideSet = true
+	}
+	if raw, ok := fields["annotation"]; ok {
+		if err := json.Unmarshal(raw, &in.Annotation); err != nil {
+			return person.UpdateInput{}, errors.New("annotation must be a string or null")
+		}
+		in.AnnotationSet = true
 	}
 	if raw, ok := fields["middle_names"]; ok {
 		var names []string

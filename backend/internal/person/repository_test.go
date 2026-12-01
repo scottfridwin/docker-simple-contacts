@@ -140,7 +140,7 @@ func relationshipPersonRow(id, owner uuid.UUID) scanStub {
 		(*string)(nil), (*string)(nil), (*string)(nil),
 		[]contactsync.LabeledValue{}, []contactsync.LabeledValue{}, []contactsync.Address{},
 		(*contactsync.Organization)(nil), (*string)(nil), map[string]any{}, false, []string{},
-		now, now, (*time.Time)(nil), &owner, (*string)(nil)}}
+		(*string)(nil), (*string)(nil), now, now, (*time.Time)(nil), &owner, (*string)(nil)}}
 }
 
 func TestCrossOwnerRelationshipOutboxIsAtomic(t *testing.T) {
@@ -340,7 +340,7 @@ func TestScanPersonNormalizesNilCollections(t *testing.T) {
 		(*string)(nil), (*string)(nil), (*string)(nil),
 		[]contactsync.LabeledValue(nil), []contactsync.LabeledValue(nil), []contactsync.Address(nil),
 		(*contactsync.Organization)(nil), (*string)(nil), map[string]any(nil), false, []string(nil),
-		now, now, (*time.Time)(nil),
+		(*string)(nil), (*string)(nil), now, now, (*time.Time)(nil),
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -367,7 +367,7 @@ func TestScanPersonPreservesValues(t *testing.T) {
 		&nickname, (*string)(nil), &nickname,
 		[]contactsync.LabeledValue{{Value: "a@example.com"}}, []contactsync.LabeledValue{{Value: "555"}}, []contactsync.Address{{City: "Springfield"}},
 		&contactsync.Organization{Name: "Acme"}, &nickname, map[string]any{"x": "y"}, true, []string{"Family"},
-		now, now, &deleted,
+		(*string)(nil), (*string)(nil), now, now, &deleted,
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -386,7 +386,7 @@ func TestScanPersonAccessible(t *testing.T) {
 		(*string)(nil), (*string)(nil), (*string)(nil),
 		[]contactsync.LabeledValue(nil), []contactsync.LabeledValue(nil), []contactsync.Address(nil),
 		(*contactsync.Organization)(nil), (*string)(nil), map[string]any(nil), false, []string(nil),
-		now, now, (*time.Time)(nil),
+		(*string)(nil), (*string)(nil), now, now, (*time.Time)(nil),
 		&ownerID, &ownerName,
 	}})
 	if err != nil {

@@ -51,9 +51,11 @@ paths:
           schema: { type: string, enum: [asc, desc], default: asc }
         - name: first_name
           in: query
+          description: Case-insensitive substring match against first_name or display_name_override.
           schema: { type: string }
         - name: last_name
           in: query
+          description: Case-insensitive substring match against last_name or display_name_override.
           schema: { type: string }
         - name: favorite
           in: query
@@ -496,7 +498,8 @@ components:
         Map of freeform (any non-empty, printable, case-sensitive) keys to
         scalar values. Max 64 fields; key max 64 chars; string value max
         1024 chars. Synced bidirectionally with Google Contacts as
-        userDefined entries.
+        userDefined entries. New keys beginning with contacts_name_presentation
+        are reserved; already-existing local keys are preserved.
     LabeledValue:
       type: object
       required: [label, value]
@@ -530,7 +533,9 @@ components:
           items: { type: string }
         last_name: { type: string }
         suffix: { type: string, maxLength: 255, nullable: true }
-        display_name: { type: string }
+        display_name_override: { type: string, maxLength: 255, nullable: true, description: "Optional presentation override, limited to 255 UTF-8 bytes. Blank input becomes null; nonblank input is preserved." }
+        annotation: { type: string, maxLength: 255, nullable: true, description: "Optional contextual annotation, limited to 255 UTF-8 bytes. Blank input becomes null; nonblank input is preserved." }
+        display_name: { type: string, readOnly: true, description: "Effective name: override with real suffix, or derived name; non-blank annotation is appended in parentheses." }
         nickname: { type: string, nullable: true }
         pronouns: { type: string, nullable: true }
         birthdate: { type: string, format: date, nullable: true }
@@ -579,6 +584,8 @@ components:
           items: { type: string }
         last_name: { type: string, maxLength: 255 }
         suffix: { type: string, maxLength: 255 }
+        display_name_override: { type: string, maxLength: 255, nullable: true, description: "Optional presentation override, limited to 255 UTF-8 bytes. Blank input becomes null; nonblank input is preserved." }
+        annotation: { type: string, maxLength: 255, nullable: true, description: "Optional contextual annotation, limited to 255 UTF-8 bytes. Blank input becomes null; nonblank input is preserved." }
         nickname: { type: string, maxLength: 255 }
         pronouns: { type: string, maxLength: 255 }
         birthdate: { type: string, format: date }
@@ -614,6 +621,8 @@ components:
           items: { type: string }
         last_name: { type: string, maxLength: 255 }
         suffix: { type: string, maxLength: 255, nullable: true }
+        display_name_override: { type: string, maxLength: 255, nullable: true, description: "Optional presentation override, limited to 255 UTF-8 bytes; null or blank clears it, nonblank input is preserved." }
+        annotation: { type: string, maxLength: 255, nullable: true, description: "Optional contextual annotation, limited to 255 UTF-8 bytes; null or blank clears it, nonblank input is preserved." }
         nickname: { type: string, maxLength: 255 }
         pronouns: { type: string, maxLength: 255 }
         birthdate: { type: string, format: date }

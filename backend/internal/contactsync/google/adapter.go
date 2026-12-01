@@ -35,9 +35,10 @@ const (
 	// the People API has no native pronouns concept - reserved the same way
 	// localIDUserDefinedKey is, so it's excluded from the user's own
 	// custom_fields and not shown as a normal editable field.
-	pronounsUserDefinedKey = "contacts_pronouns"
-	remoteUpdatedFieldKey  = "_google_updated_at"
-	googleIssuer           = "https://accounts.google.com"
+	pronounsUserDefinedKey         = "contacts_pronouns"
+	namePresentationUserDefinedKey = person.ReservedNamePresentationPrefix
+	remoteUpdatedFieldKey          = "_google_updated_at"
+	googleIssuer                   = "https://accounts.google.com"
 )
 
 // Config controls OAuth and API endpoints for Google sync.
@@ -395,7 +396,10 @@ func (a *Adapter) UpsertRecord(ctx context.Context, session contactsync.AuthSess
 		return contactsync.ProviderRecord{}, err
 	}
 	if strings.TrimSpace(record.ExternalID) == "" {
-		payload := toGooglePerson(record, "")
+		payload, err := toGooglePerson(record, "")
+		if err != nil {
+			return contactsync.ProviderRecord{}, err
+		}
 		var created googlePerson
 		if err := a.postJSON(ctx, session.AccessToken, "/people:createContact", payload, &created); err != nil {
 			return contactsync.ProviderRecord{}, err
@@ -442,7 +446,10 @@ func (a *Adapter) UpsertRecord(ctx context.Context, session contactsync.AuthSess
 
 // updateContact sends one updateContact PATCH using the given etag.
 func (a *Adapter) updateContact(ctx context.Context, accessToken string, record contactsync.Record, etag string, values url.Values) (googlePerson, error) {
-	payload := toGooglePerson(record, etag)
+	payload, err := toGooglePerson(record, etag)
+	if err != nil {
+		return googlePerson{}, err
+	}
 	var updated googlePerson
 	if err := a.patchJSON(ctx, accessToken, "/"+record.ExternalID+":updateContact?"+values.Encode(), payload, &updated); err != nil {
 		return googlePerson{}, err
@@ -1171,6 +1178,9 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 			return a.reconcileExisting(ctx, accountID, session, existing, remoteModel, remote, pending)
 		}
 	}
+	if (fieldBool(remote.Record.Fields, "invalid_name_presentation") || fieldBool(remote.Record.Fields, "name_presentation_suffix_conflict") || fieldBool(remote.Record.Fields, "name_presentation_override_conflict")) && !remote.Record.Tombstone.Deleted {
+		return fmt.Errorf("invalid or conflicting google name presentation metadata for %s", remote.Record.ExternalID)
+	}
 
 	if remote.Record.Tombstone.Deleted && localID != nil && a.links != nil {
 		link, err := a.links.Get(ctx, accountID, *localID)
@@ -1269,6 +1279,7 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 	// it opportunistically. This also self-heals the link table for contacts
 	// that were synced before per-account link tracking existed (or just
 	// matched by name for the first time).
+	wasLinked := a.remoteIDFor(ctx, accountID, local.ID) == remote.Record.ExternalID
 	a.linkRecord(ctx, accountID, local.ID, remote.Record.ExternalID)
 
 	remoteUpdatedAt := extractUpdatedAt(remote)
@@ -1303,12 +1314,54 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 
 	if remoteUpdatedAt.After(local.UpdatedAt) {
 		update := fieldAwareUpdate(remote.Record.Fields, remoteModel)
-		_, verrs, err := a.people.Update(contactsync.WithSyncOrigin(ctx, accountID), local.ID, update)
+		if fieldBool(remote.Record.Fields, "name_presentation_suffix_conflict") || fieldBool(remote.Record.Fields, "name_presentation_override_conflict") {
+			a.logger.Warn("google name presentation was edited ambiguously; preserving affected local fields", "person_id", local.ID, "external_id", remote.Record.ExternalID)
+		}
+		if fieldBool(remote.Record.Fields, "invalid_name_presentation") ||
+			((local.DisplayNameOverride != nil || local.Annotation != nil) && !fieldBool(remote.Record.Fields, "name_presentation")) {
+			a.logger.Warn("google name presentation metadata missing or invalid; preserving local name", "person_id", local.ID, "external_id", remote.Record.ExternalID)
+			update.FirstNameSet = false
+			update.MiddleNamesSet = false
+			update.LastNameSet = false
+			update.SuffixSet = false
+			update.DisplayNameOverrideSet = false
+			update.AnnotationSet = false
+		} else if local.DisplayNameOverride != nil && fieldBool(remote.Record.Fields, "name_presentation") {
+			// Google edits to the presentation must not replace the real name.
+			update.FirstNameSet = false
+			update.MiddleNamesSet = false
+			update.LastNameSet = false
+			update.SuffixSet = false
+		}
+		if wasLinked && fieldBool(remote.Record.Fields, "name_presentation") {
+			// Metadata reflects an earlier local export, not an independent
+			// Google annotation edit. Never resurrect locally cleared fields.
+			update.AnnotationSet = false
+			if !sameOptionalString(local.Annotation, remoteModel.Annotation) {
+				update.SuffixSet = false
+			}
+			if local.DisplayNameOverride != nil && !fieldBool(remote.Record.Fields, "name_presentation_override_changed") {
+				update.DisplayNameOverrideSet = false
+			}
+			if local.DisplayNameOverride == nil && remoteModel.DisplayNameOverride != nil {
+				update.FirstNameSet = false
+				update.MiddleNamesSet = false
+				update.LastNameSet = false
+				update.SuffixSet = false
+				update.DisplayNameOverrideSet = false
+			}
+		}
+		updated, verrs, err := a.people.Update(contactsync.WithSyncOrigin(ctx, accountID), local.ID, update)
 		if err != nil {
 			return fmt.Errorf("updating local person %s: %w", local.ID.String(), err)
 		}
 		if verrs.HasErrors() {
 			return fmt.Errorf("updating local person %s: %s", local.ID.String(), verrs.Error())
+		}
+		if update.DisplayNameOverrideSet && fieldBool(remote.Record.Fields, "name_presentation_override_changed") {
+			if err := a.acknowledgeNamePresentation(ctx, session, remote, updated); err != nil {
+				return fmt.Errorf("acknowledging google name edit for person %s: %w", local.ID, err)
+			}
 		}
 		if err := a.reconcileRemotePhoto(ctx, session, local.ID, remote); err != nil {
 			a.logger.Warn("failed to store google photo for existing person", "person_id", local.ID, "error", err)
@@ -1324,6 +1377,13 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 		return err
 	}
 	return nil
+}
+
+func sameOptionalString(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 // fieldAwareUpdate builds the local UpdateInput to apply when the remote
@@ -1351,6 +1411,14 @@ func fieldAwareUpdate(fields map[string]contactsync.FieldState, remoteModel pers
 	if fieldIsSet(fields, "suffix") {
 		update.Suffix = remoteModel.Suffix
 		update.SuffixSet = true
+	}
+	if fieldIsSet(fields, "display_name_override") {
+		update.DisplayNameOverride = remoteModel.DisplayNameOverride
+		update.DisplayNameOverrideSet = true
+	}
+	if fieldIsSet(fields, "annotation") {
+		update.Annotation = remoteModel.Annotation
+		update.AnnotationSet = true
 	}
 	if fieldIsSet(fields, "nickname") {
 		update.Nickname = remoteModel.Nickname
@@ -1492,6 +1560,8 @@ func snapshotToRecord(snapshot contactsync.PersonSnapshot) contactsync.Record {
 	record.Fields["middle_names"] = contactsync.FieldState{IsSet: true, Value: append([]string(nil), snapshot.MiddleNames...), UpdatedAt: snapshot.UpdatedAt}
 	record.Fields["last_name"] = contactsync.FieldState{IsSet: true, Value: snapshot.LastName, UpdatedAt: snapshot.UpdatedAt}
 	record.Fields["suffix"] = contactsync.FieldState{IsSet: true, Value: snapshot.Suffix, UpdatedAt: snapshot.UpdatedAt}
+	record.Fields["display_name_override"] = contactsync.FieldState{IsSet: true, Value: snapshot.DisplayNameOverride, UpdatedAt: snapshot.UpdatedAt}
+	record.Fields["annotation"] = contactsync.FieldState{IsSet: true, Value: snapshot.Annotation, UpdatedAt: snapshot.UpdatedAt}
 	record.Fields["phone_numbers"] = contactsync.FieldState{IsSet: true, Value: append([]contactsync.LabeledValue(nil), snapshot.PhoneNumbers...), UpdatedAt: snapshot.UpdatedAt}
 	record.Fields["emails"] = contactsync.FieldState{IsSet: true, Value: append([]contactsync.LabeledValue(nil), snapshot.Emails...), UpdatedAt: snapshot.UpdatedAt}
 	record.Fields["addresses"] = contactsync.FieldState{IsSet: true, Value: append([]contactsync.Address(nil), snapshot.Addresses...), UpdatedAt: snapshot.UpdatedAt}
@@ -1527,14 +1597,16 @@ func personToRecord(p person.Person, externalID string) contactsync.Record {
 			UpdatedAt: p.UpdatedAt,
 		},
 		Fields: map[string]contactsync.FieldState{
-			"first_name":    {IsSet: true, Value: p.FirstName, UpdatedAt: p.UpdatedAt},
-			"middle_names":  {IsSet: true, Value: append([]string(nil), p.MiddleNames...), UpdatedAt: p.UpdatedAt},
-			"last_name":     {IsSet: true, Value: p.LastName, UpdatedAt: p.UpdatedAt},
-			"suffix":        {IsSet: true, Value: p.Suffix, UpdatedAt: p.UpdatedAt},
-			"phone_numbers": {IsSet: true, Value: append([]contactsync.LabeledValue(nil), p.PhoneNumbers...), UpdatedAt: p.UpdatedAt},
-			"emails":        {IsSet: true, Value: append([]contactsync.LabeledValue(nil), p.Emails...), UpdatedAt: p.UpdatedAt},
-			"addresses":     {IsSet: true, Value: append([]contactsync.Address(nil), p.Addresses...), UpdatedAt: p.UpdatedAt},
-			"local_id":      {IsSet: true, Value: p.ID.String(), UpdatedAt: p.UpdatedAt},
+			"first_name":            {IsSet: true, Value: p.FirstName, UpdatedAt: p.UpdatedAt},
+			"middle_names":          {IsSet: true, Value: append([]string(nil), p.MiddleNames...), UpdatedAt: p.UpdatedAt},
+			"last_name":             {IsSet: true, Value: p.LastName, UpdatedAt: p.UpdatedAt},
+			"suffix":                {IsSet: true, Value: p.Suffix, UpdatedAt: p.UpdatedAt},
+			"display_name_override": {IsSet: true, Value: p.DisplayNameOverride, UpdatedAt: p.UpdatedAt},
+			"annotation":            {IsSet: true, Value: p.Annotation, UpdatedAt: p.UpdatedAt},
+			"phone_numbers":         {IsSet: true, Value: append([]contactsync.LabeledValue(nil), p.PhoneNumbers...), UpdatedAt: p.UpdatedAt},
+			"emails":                {IsSet: true, Value: append([]contactsync.LabeledValue(nil), p.Emails...), UpdatedAt: p.UpdatedAt},
+			"addresses":             {IsSet: true, Value: append([]contactsync.Address(nil), p.Addresses...), UpdatedAt: p.UpdatedAt},
+			"local_id":              {IsSet: true, Value: p.ID.String(), UpdatedAt: p.UpdatedAt},
 		},
 	}
 	if p.Organization != nil {
@@ -1562,15 +1634,19 @@ func remoteToLocal(record contactsync.ProviderRecord) (person.CreateInput, *uuid
 	firstName := fieldString(record.Record.Fields, "first_name")
 	middleNames := fieldStrings(record.Record.Fields, "middle_names")
 	lastName := fieldString(record.Record.Fields, "last_name")
+	if fieldBool(record.Record.Fields, "name_presentation") && fieldIsSet(record.Record.Fields, "display_name_override") {
+		firstName = fieldRawString(record.Record.Fields, "first_name")
+		lastName = fieldRawString(record.Record.Fields, "last_name")
+	}
 	organization := fieldOrganization(record.Record.Fields, "organization")
 	phoneNumbers := fieldLabeledValues(record.Record.Fields, "phone_numbers")
 	emails := fieldLabeledValues(record.Record.Fields, "emails")
 	addresses := fieldAddresses(record.Record.Fields, "addresses")
 	hasOrganizationName := organization != nil && strings.TrimSpace(organization.Name) != ""
-	if firstName == "" && !hasOrganizationName {
+	if firstName == "" && !hasOrganizationName && !fieldBool(record.Record.Fields, "name_presentation") {
 		firstName = "Unknown"
 	}
-	if lastName == "" && !hasOrganizationName {
+	if lastName == "" && !hasOrganizationName && !fieldBool(record.Record.Fields, "name_presentation") {
 		lastName = "Unknown"
 	}
 	create := person.CreateInput{
@@ -1597,8 +1673,18 @@ func remoteToLocal(record contactsync.ProviderRecord) (person.CreateInput, *uuid
 	if birthdate := fieldString(record.Record.Fields, "birthdate"); birthdate != "" {
 		create.Birthdate = &birthdate
 	}
-	if suffix := fieldString(record.Record.Fields, "suffix"); suffix != "" {
+	suffix := fieldString(record.Record.Fields, "suffix")
+	if fieldBool(record.Record.Fields, "name_presentation") {
+		suffix = fieldRawString(record.Record.Fields, "suffix")
+	}
+	if suffix != "" {
 		create.Suffix = &suffix
+	}
+	if override := fieldRawString(record.Record.Fields, "display_name_override"); override != "" {
+		create.DisplayNameOverride = &override
+	}
+	if annotation := fieldRawString(record.Record.Fields, "annotation"); annotation != "" {
+		create.Annotation = &annotation
 	}
 	localIDRaw := fieldString(record.Record.Fields, "local_id")
 	if localIDRaw == "" {
@@ -1642,12 +1728,23 @@ const (
 )
 
 func fieldString(fields map[string]contactsync.FieldState, key string) string {
+	return strings.TrimSpace(fieldRawString(fields, key))
+}
+
+func fieldRawString(fields map[string]contactsync.FieldState, key string) string {
 	field, ok := fields[key]
 	if !ok || !field.IsSet || field.Value == nil {
 		return ""
 	}
-	value, _ := field.Value.(string)
-	return strings.TrimSpace(value)
+	switch value := field.Value.(type) {
+	case string:
+		return value
+	case *string:
+		if value != nil {
+			return *value
+		}
+	}
+	return ""
 }
 
 func fieldStrings(fields map[string]contactsync.FieldState, key string) []string {
@@ -1849,6 +1946,9 @@ type googleMetadata struct {
 
 type googleSource struct {
 	UpdateTime string `json:"updateTime"`
+	ID         string `json:"id,omitempty"`
+	Type       string `json:"type,omitempty"`
+	ETag       string `json:"etag,omitempty"`
 }
 
 type googleName struct {
@@ -2131,9 +2231,13 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 	fields["relations"] = contactsync.FieldState{IsSet: true, Value: relations, UpdatedAt: updatedAt}
 	fields[remoteUpdatedFieldKey] = contactsync.FieldState{IsSet: true, Value: updatedAt.Format(time.RFC3339Nano), UpdatedAt: updatedAt}
 	customFields := map[string]any{}
+	applyNamePresentation(in, name, fields, updatedAt)
 	localIDSeen := false
 	localIDAmbiguous := false
 	for _, item := range in.UserDefined {
+		if isNamePresentationKey(item.Key) {
+			continue
+		}
 		if item.Key == localIDUserDefinedKey {
 			// Google enforces no uniqueness on userDefined labels - a second
 			// custom field also labeled "contacts_local_id" (e.g. hand-added
@@ -2192,16 +2296,17 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 	}
 }
 
-func toGooglePerson(record contactsync.Record, etag string) googlePerson {
+func toGooglePerson(record contactsync.Record, etag string) (googlePerson, error) {
 	firstName := fieldString(record.Fields, "first_name")
 	middleNames := fieldStrings(record.Fields, "middle_names")
 	lastName := fieldString(record.Fields, "last_name")
 	org := fieldOrganization(record.Fields, "organization")
 	hasOrganizationName := org != nil && strings.TrimSpace(org.Name) != ""
-	if firstName == "" && !hasOrganizationName {
+	hasPresentation := fieldString(record.Fields, "display_name_override") != "" || fieldString(record.Fields, "annotation") != ""
+	if firstName == "" && !hasOrganizationName && !hasPresentation {
 		firstName = "Unknown"
 	}
-	if lastName == "" && !hasOrganizationName {
+	if lastName == "" && !hasOrganizationName && !hasPresentation {
 		lastName = "Unknown"
 	}
 	middleName := ""
@@ -2254,6 +2359,9 @@ func toGooglePerson(record contactsync.Record, etag string) googlePerson {
 	userDefined := []googleUserDefined{}
 	for key, value := range fieldCustomFields(record.Fields, "custom_fields") {
 		key = strings.TrimSpace(key)
+		if isNamePresentationKey(key) {
+			return googlePerson{}, fmt.Errorf("custom field %q conflicts with reserved google name presentation metadata", key)
+		}
 		if key == "" || key == localIDUserDefinedKey || key == pronounsUserDefinedKey {
 			continue
 		}
@@ -2269,19 +2377,21 @@ func toGooglePerson(record contactsync.Record, etag string) googlePerson {
 	if pronouns := fieldString(record.Fields, "pronouns"); pronouns != "" {
 		userDefined = append(userDefined, googleUserDefined{Key: pronounsUserDefinedKey, Value: pronouns})
 	}
+	name, metadata, err := exportNamePresentation(record.Fields, googleName{
+		GivenName: firstName, MiddleName: middleName, FamilyName: lastName, HonorificSuffix: suffix,
+	})
+	if err != nil {
+		return googlePerson{}, err
+	}
+	userDefined = append(userDefined, metadata...)
 	relations := fieldLabeledValues(record.Fields, "relations")
 	relationValues := make([]googleRelation, 0, len(relations))
 	for _, rel := range relations {
 		relationValues = append(relationValues, googleRelation{Person: rel.Value, Type: rel.Label})
 	}
 	var names []googleName
-	if firstName != "" || middleName != "" || lastName != "" || suffix != "" {
-		names = []googleName{{
-			GivenName:       firstName,
-			MiddleName:      middleName,
-			FamilyName:      lastName,
-			HonorificSuffix: suffix,
-		}}
+	if name.GivenName != "" || name.MiddleName != "" || name.FamilyName != "" || name.HonorificSuffix != "" {
+		names = []googleName{name}
 	}
 	return googlePerson{
 		ResourceName:   record.ExternalID,
@@ -2296,7 +2406,7 @@ func toGooglePerson(record contactsync.Record, etag string) googlePerson {
 		Birthdays:      toGoogleBirthday(birthdate),
 		Relations:      relationValues,
 		UserDefined:    userDefined,
-	}
+	}, nil
 }
 
 // formatGoogleBirthday returns the first fully-specified (year/month/day)

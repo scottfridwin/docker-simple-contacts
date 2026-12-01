@@ -72,4 +72,27 @@ describe('PersonList', () => {
     expect(screen.queryByText(/shared by/i)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^delete$/i })).toBeInTheDocument();
   });
+
+  it('hides Google name presentation metadata from custom fields while rendering the API display name', () => {
+    const person = makePerson({
+      display_name: 'Ada Lovelace',
+      display_name_override: 'Augusta Byron',
+      custom_fields: {
+        contacts_pronouns: 'they/them',
+        contacts_name_presentation: 'first chunk',
+        contacts_name_presentation_1: 'second chunk',
+        contacts_name_presentation_2: 'third chunk',
+        '  contacts_name_presentation_3': 'fourth chunk',
+        favorite_color: 'blue',
+      },
+    });
+
+    render(<PersonList persons={[person]} onEdit={vi.fn()} onDelete={vi.fn()} />);
+
+    expect(screen.getByText('Ada Lovelace')).toBeInTheDocument();
+    expect(screen.getByText('favorite_color: blue')).toBeInTheDocument();
+    expect(screen.queryByText(/contacts_pronouns/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/contacts_name_presentation/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Augusta Byron')).not.toBeInTheDocument();
+  });
 });

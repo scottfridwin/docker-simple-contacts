@@ -14,22 +14,23 @@ import (
 
 // Custom field policy constants (from implementation decisions).
 const (
-	MaxCustomFields       = 64
-	MaxKeyLength          = 64
-	MaxStringValueLength  = 1024
-	MaxNameLength         = 255
-	MaxMiddleNames        = 16
-	MaxPhoneNumbers       = 10
-	MaxPhoneNumberLength  = 50
-	MaxEmails             = 10
-	MaxEmailLength        = 254
-	MaxLabelLength        = 50
-	MaxAddresses          = 10
-	MaxAddressFieldLength = 255
-	MaxOrgFieldLength     = 255
-	MaxNotesLength        = 4096
-	MaxPersonLabels       = 25
-	MaxPersonLabelLength  = 64
+	ReservedNamePresentationPrefix = "contacts_name_presentation"
+	MaxCustomFields                = 64
+	MaxKeyLength                   = 64
+	MaxStringValueLength           = 1024
+	MaxNameLength                  = 255
+	MaxMiddleNames                 = 16
+	MaxPhoneNumbers                = 10
+	MaxPhoneNumberLength           = 50
+	MaxEmails                      = 10
+	MaxEmailLength                 = 254
+	MaxLabelLength                 = 50
+	MaxAddresses                   = 10
+	MaxAddressFieldLength          = 255
+	MaxOrgFieldLength              = 255
+	MaxNotesLength                 = 4096
+	MaxPersonLabels                = 25
+	MaxPersonLabelLength           = 64
 )
 
 var emailPattern = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
@@ -70,10 +71,17 @@ func ValidateCreate(in CreateInput) ValidationErrors {
 	if in.Suffix != nil {
 		errs = append(errs, validateOptionalShortField("suffix", *in.Suffix)...)
 	}
+	if in.DisplayNameOverride != nil {
+		errs = append(errs, validateOptionalShortField("display_name_override", *in.DisplayNameOverride)...)
+	}
+	if in.Annotation != nil {
+		errs = append(errs, validateOptionalShortField("annotation", *in.Annotation)...)
+	}
 	if in.Birthdate != nil {
 		errs = append(errs, validateBirthdate(*in.Birthdate)...)
 	}
 	errs = append(errs, ValidateCustomFields(in.CustomFields)...)
+	errs = append(errs, validateNewReservedCustomFields(in.CustomFields, nil)...)
 	errs = append(errs, validatePhoneNumbers(in.PhoneNumbers)...)
 	errs = append(errs, validateEmails(in.Emails)...)
 	errs = append(errs, validateAddresses(in.Addresses)...)
@@ -84,6 +92,18 @@ func ValidateCreate(in CreateInput) ValidationErrors {
 		errs = append(errs, validateNotes(*in.Notes)...)
 	}
 	errs = append(errs, validateLabels(in.Labels)...)
+	return errs
+}
+
+func validateNewReservedCustomFields(fields, existing map[string]any) ValidationErrors {
+	var errs ValidationErrors
+	for key := range fields {
+		if strings.HasPrefix(strings.TrimSpace(key), ReservedNamePresentationPrefix) {
+			if _, found := existing[key]; !found {
+				errs = append(errs, ValidationError{Field: "custom_fields." + key, Message: "key uses a reserved system prefix"})
+			}
+		}
+	}
 	return errs
 }
 
@@ -111,6 +131,12 @@ func ValidateUpdate(in UpdateInput) ValidationErrors {
 	}
 	if in.SuffixSet && in.Suffix != nil {
 		errs = append(errs, validateOptionalShortField("suffix", *in.Suffix)...)
+	}
+	if in.DisplayNameOverrideSet && in.DisplayNameOverride != nil {
+		errs = append(errs, validateOptionalShortField("display_name_override", *in.DisplayNameOverride)...)
+	}
+	if in.AnnotationSet && in.Annotation != nil {
+		errs = append(errs, validateOptionalShortField("annotation", *in.Annotation)...)
 	}
 	if in.BirthdateSet && in.Birthdate != nil {
 		errs = append(errs, validateBirthdate(*in.Birthdate)...)

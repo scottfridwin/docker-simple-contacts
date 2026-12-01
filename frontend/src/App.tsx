@@ -438,6 +438,15 @@ export default function App() {
         first_name: values.first_name,
         last_name: values.last_name,
         middle_names: values.middle_names,
+        suffix: values.suffix || (view.mode === 'edit' ? null : undefined),
+        display_name_override:
+          values.display_name_override === ''
+            ? view.mode === 'edit'
+              ? null
+              : undefined
+            : values.display_name_override,
+        annotation:
+          values.annotation === '' ? (view.mode === 'edit' ? null : undefined) : values.annotation,
         nickname: values.nickname || undefined,
         pronouns: values.pronouns || undefined,
         birthdate: values.birthdate || undefined,

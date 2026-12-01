@@ -268,3 +268,21 @@ that exercises the real `Adapter.Sync()` against a real Postgres-backed
   Existing links start without a baseline. No sync adapter uses this storage
   yet, so conflict behavior is unchanged until reconciliation is implemented.
 
+### Google name presentation
+
+A display-name override is split on whitespace into Google first, middle and
+last name fields; the real suffix and parenthesized annotation are rendered in
+`honorificSuffix`. Chunked `userDefined` metadata using the reserved
+`contacts_name_presentation` prefix stores the canonical name and exported
+projection. With valid metadata, Google-side name edits update the override
+without changing canonical names. A successful import updates the metadata
+snapshot without rewriting Google name fields, so later pulls do not replay
+an already-imported edit over a newer local override. Google-side suffix edits are ambiguous when
+presentation metadata is present: retain the local suffix and annotation and
+log the ambiguity.
+
+For linked contacts, missing or invalid metadata preserves the existing local
+name and is logged. Canonical-name recovery from Google alone is impossible
+without the metadata. Existing local custom fields colliding with the reserved
+prefix are retained; Google export fails explicitly until they are removed.
+

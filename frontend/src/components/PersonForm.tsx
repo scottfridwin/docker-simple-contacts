@@ -6,6 +6,7 @@ import {
   MAX_CUSTOM_FIELDS,
   type DraftCustomField,
 } from '../customFields';
+import { isReservedSyncField } from '../reservedFields';
 import { RelationshipsEditor } from './RelationshipsEditor';
 import { SharesEditor } from './SharesEditor';
 
@@ -14,6 +15,8 @@ export interface PersonFormValues {
   middle_names: string[];
   last_name: string;
   suffix: string;
+  display_name_override: string;
+  annotation: string;
   nickname: string;
   pronouns: string;
   birthdate: string;
@@ -37,16 +40,10 @@ interface PersonFormProps {
   onLeaveShare?: (person: Person) => void;
 }
 
-const RESERVED_SYNC_FIELDS = new Set([
-  'google_resource_name',
-  '_google_updated_at',
-  'contacts_local_id',
-]);
-
 function draftsFromPerson(person?: Person): DraftCustomField[] {
   if (!person) return [];
   return Object.entries(person.custom_fields ?? {})
-    .filter(([key]) => !RESERVED_SYNC_FIELDS.has(key))
+    .filter(([key]) => !isReservedSyncField(key))
     .map(([key, value]) => ({
       key,
       type: inferType(value),
@@ -269,6 +266,10 @@ export function PersonForm({
   const [firstName, setFirstName] = useState(initial?.first_name ?? '');
   const [lastName, setLastName] = useState(initial?.last_name ?? '');
   const [suffix, setSuffix] = useState(initial?.suffix ?? '');
+  const [displayNameOverride, setDisplayNameOverride] = useState(
+    initial?.display_name_override ?? '',
+  );
+  const [annotation, setAnnotation] = useState(initial?.annotation ?? '');
   const [middleNames, setMiddleNames] = useState<string[]>(initial?.middle_names ?? []);
   const [nickname, setNickname] = useState(initial?.nickname ?? '');
   const [pronouns, setPronouns] = useState(initial?.pronouns ?? '');
@@ -283,6 +284,11 @@ export function PersonForm({
   const [labels, setLabels] = useState<string[]>(initial?.labels ?? []);
   const [drafts, setDrafts] = useState<DraftCustomField[]>(draftsFromPerson(initial));
   const [syncMetadata] = useState<SyncMetadata>(syncMetadataFromPerson(initial));
+  const [reservedSyncFields] = useState(
+    Object.fromEntries(
+      Object.entries(initial?.custom_fields ?? {}).filter(([key]) => isReservedSyncField(key)),
+    ),
+  );
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<number, string>>({});
 
@@ -317,6 +323,8 @@ export function PersonForm({
       first_name: firstName.trim(),
       last_name: lastName.trim(),
       suffix: suffix.trim(),
+      display_name_override: displayNameOverride,
+      annotation,
       nickname: nickname.trim(),
       pronouns: pronouns.trim(),
       birthdate: birthdate.trim(),
@@ -352,6 +360,7 @@ export function PersonForm({
         ...(syncMetadata.googleUpdatedAt
           ? { _google_updated_at: syncMetadata.googleUpdatedAt }
           : {}),
+        ...reservedSyncFields,
       },
       sync_metadata: syncMetadata,
     });
@@ -393,6 +402,18 @@ export function PersonForm({
       </div>
 
       <div className="field">
+        <label htmlFor="display_name_override">Display Name</label>
+        <input
+          id="display_name_override"
+          value={displayNameOverride}
+          onChange={(e) => setDisplayNameOverride(e.target.value)}
+        />
+        {combinedErrors.display_name_override && (
+          <span className="error">{combinedErrors.display_name_override}</span>
+        )}
+      </div>
+
+      <div className="field">
         <label htmlFor="nickname">Nickname</label>
         <input id="nickname" value={nickname} onChange={(e) => setNickname(e.target.value)} />
       </div>
@@ -401,6 +422,12 @@ export function PersonForm({
         <label htmlFor="suffix">Suffix</label>
         <input id="suffix" value={suffix} onChange={(e) => setSuffix(e.target.value)} />
         {combinedErrors.suffix && <span className="error">{combinedErrors.suffix}</span>}
+      </div>
+
+      <div className="field">
+        <label htmlFor="annotation">Annotation</label>
+        <input id="annotation" value={annotation} onChange={(e) => setAnnotation(e.target.value)} />
+        {combinedErrors.annotation && <span className="error">{combinedErrors.annotation}</span>}
       </div>
 
       <div className="field">

@@ -53,28 +53,30 @@ type Photo struct {
 
 // PersonSnapshot is the provider-neutral shape used by the sync core.
 type PersonSnapshot struct {
-	ID           uuid.UUID      `json:"id"`
-	OwnerID      *uuid.UUID     `json:"owner_id,omitempty"`
-	FirstName    string         `json:"first_name"`
-	MiddleNames  []string       `json:"middle_names"`
-	LastName     string         `json:"last_name"`
-	Suffix       *string        `json:"suffix,omitempty"`
-	DisplayName  string         `json:"display_name"`
-	Nickname     *string        `json:"nickname,omitempty"`
-	Pronouns     *string        `json:"pronouns,omitempty"`
-	Birthdate    *string        `json:"birthdate,omitempty"`
-	Emails       []LabeledValue `json:"emails"`
-	PhoneNumbers []LabeledValue `json:"phone_numbers"`
-	Addresses    []Address      `json:"addresses"`
-	Organization *Organization  `json:"organization,omitempty"`
-	Notes        *string        `json:"notes,omitempty"`
-	CustomFields map[string]any `json:"custom_fields"`
-	Labels       []string       `json:"labels"`
-	IsFavorite   bool           `json:"is_favorite"`
-	Photo        *Photo         `json:"photo,omitempty"`
-	DeletedAt    *time.Time     `json:"deleted_at,omitempty"`
-	CreatedAt    time.Time      `json:"created_at"`
-	UpdatedAt    time.Time      `json:"updated_at"`
+	ID                  uuid.UUID      `json:"id"`
+	OwnerID             *uuid.UUID     `json:"owner_id,omitempty"`
+	FirstName           string         `json:"first_name"`
+	MiddleNames         []string       `json:"middle_names"`
+	LastName            string         `json:"last_name"`
+	Suffix              *string        `json:"suffix,omitempty"`
+	DisplayName         string         `json:"display_name"`
+	DisplayNameOverride *string        `json:"display_name_override,omitempty"`
+	Annotation          *string        `json:"annotation,omitempty"`
+	Nickname            *string        `json:"nickname,omitempty"`
+	Pronouns            *string        `json:"pronouns,omitempty"`
+	Birthdate           *string        `json:"birthdate,omitempty"`
+	Emails              []LabeledValue `json:"emails"`
+	PhoneNumbers        []LabeledValue `json:"phone_numbers"`
+	Addresses           []Address      `json:"addresses"`
+	Organization        *Organization  `json:"organization,omitempty"`
+	Notes               *string        `json:"notes,omitempty"`
+	CustomFields        map[string]any `json:"custom_fields"`
+	Labels              []string       `json:"labels"`
+	IsFavorite          bool           `json:"is_favorite"`
+	Photo               *Photo         `json:"photo,omitempty"`
+	DeletedAt           *time.Time     `json:"deleted_at,omitempty"`
+	CreatedAt           time.Time      `json:"created_at"`
+	UpdatedAt           time.Time      `json:"updated_at"`
 }
 
 // PersonChange is emitted when a Person record changes locally.

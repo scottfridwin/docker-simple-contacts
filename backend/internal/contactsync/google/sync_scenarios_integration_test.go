@@ -989,6 +989,167 @@ func TestScenario_PronounsSyncBothWays(t *testing.T) {
 	}
 }
 
+func TestScenario_NamePresentationSyncAndRecovery(t *testing.T) {
+	sc := newScenario(t)
+	local := sc.createLocal("John", "Doe")
+	suffix, override, annotation := "Jr.", "Johnny Q Doe", "Neighbor"
+	middle := []string{"Anne Marie"}
+	updated, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{
+		Suffix: &suffix, SuffixSet: true, MiddleNames: &middle, MiddleNamesSet: true,
+		DisplayNameOverride: &override, DisplayNameOverrideSet: true, Annotation: &annotation, AnnotationSet: true,
+	})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("update: %v %v", err, validation)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}); err != nil {
+		t.Fatal(err)
+	}
+	all := sc.server.all()
+	if len(all) != 1 || len(all[0].Names) != 1 {
+		t.Fatalf("exported contacts = %+v", all)
+	}
+	remote := all[0]
+	if name := remote.Names[0]; name.GivenName != "Johnny" || name.MiddleName != "Q" || name.FamilyName != "Doe" || name.HonorificSuffix != "Jr. (Neighbor)" {
+		t.Fatalf("exported name = %+v", name)
+	}
+
+	recovery := newScenario(t)
+	recovery.server.seed(remote)
+	if err := recovery.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	recovered, _, err := recovery.people.List(recovery.ctx, person.ListParams{Page: 1, PageSize: 10})
+	if err != nil || len(recovered) != 1 {
+		t.Fatalf("recovered contacts = %+v: %v", recovered, err)
+	}
+	t.Cleanup(func() {
+		_, _ = recovery.pool.Exec(context.Background(), "DELETE FROM persons WHERE id = $1", recovered[0].ID)
+	})
+	if p := recovered[0]; p.FirstName != "John" || p.LastName != "Doe" || len(p.MiddleNames) != 1 || p.MiddleNames[0] != "Anne Marie" || p.DisplayNameOverride == nil || *p.DisplayNameOverride != override || p.Annotation == nil || *p.Annotation != annotation || p.Suffix == nil || *p.Suffix != suffix {
+		t.Fatalf("recovered contact = %+v", p)
+	}
+
+	newOverride := "Jack Doe"
+	updated, validation, err = sc.people.Update(sc.ctx, local.ID, person.UpdateInput{DisplayNameOverride: &newOverride, DisplayNameOverrideSet: true})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("change override: %v %v", err, validation)
+	}
+	sc.server.setUpdateTime(remote.ResourceName, time.Now().Add(time.Hour))
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	afterStalePull, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || afterStalePull.DisplayNameOverride == nil || *afterStalePull.DisplayNameOverride != newOverride {
+		t.Fatalf("stale Google metadata reverted local override: %+v: %v", afterStalePull, err)
+	}
+	updated, validation, err = sc.people.Update(sc.ctx, local.ID, person.UpdateInput{DisplayNameOverride: &override, DisplayNameOverrideSet: true})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("restore override: %v %v", err, validation)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: updated.Snapshot(nil)}); err != nil {
+		t.Fatal(err)
+	}
+	sc.server.mutate(remote.ResourceName, time.Now().Add(time.Hour), func(p *googlePerson) { p.Names[0].GivenName = "Jonathan" })
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || merged.FirstName != "John" || merged.Suffix == nil || *merged.Suffix != suffix || merged.DisplayNameOverride == nil || *merged.DisplayNameOverride != "Jonathan Q Doe" {
+		t.Fatalf("Google-side edit = %+v: %v", merged, err)
+	}
+	acknowledged, ok := sc.server.get(remote.ResourceName)
+	if !ok || fieldBool(toProviderRecord(acknowledged, nil).Record.Fields, "name_presentation_override_changed") {
+		t.Fatal("Google edit was not acknowledged in metadata")
+	}
+	updated, validation, err = sc.people.Update(sc.ctx, local.ID, person.UpdateInput{DisplayNameOverride: &newOverride, DisplayNameOverrideSet: true})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("change override after Google edit: %v %v", err, validation)
+	}
+	sc.server.setUpdateTime(remote.ResourceName, time.Now().Add(time.Hour))
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	afterAck, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || afterAck.DisplayNameOverride == nil || *afterAck.DisplayNameOverride != newOverride {
+		t.Fatalf("acknowledged Google edit reverted newer local override: %+v: %v", afterAck, err)
+	}
+	updated, validation, err = sc.people.Update(sc.ctx, local.ID, person.UpdateInput{DisplayNameOverrideSet: true, AnnotationSet: true})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("clear presentation: %v %v", err, validation)
+	}
+	sc.server.setUpdateTime(remote.ResourceName, time.Now().Add(2*time.Hour))
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	afterClear, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || afterClear.DisplayNameOverride != nil || afterClear.Annotation != nil || afterClear.FirstName != "John" {
+		t.Fatalf("stale Google metadata restored cleared fields: %+v: %v", afterClear, err)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: updated.Snapshot(nil)}); err != nil {
+		t.Fatal(err)
+	}
+	cleared, ok := sc.server.get(remote.ResourceName)
+	if !ok || cleared.Names[0].GivenName != "John" || cleared.Names[0].HonorificSuffix != "Jr." {
+		t.Fatalf("cleared Google name = %+v", cleared)
+	}
+	for _, field := range cleared.UserDefined {
+		if isNamePresentationKey(field.Key) {
+			t.Fatalf("metadata remained after clearing: %+v", cleared.UserDefined)
+		}
+	}
+}
+
+func TestScenario_NamePresentationAcrossAccountsConverges(t *testing.T) {
+	sc := newScenario(t)
+	local := sc.createLocal("John", "Doe")
+	override := "Johnny Doe"
+	updated, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{DisplayNameOverride: &override, DisplayNameOverrideSet: true})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("update: %v %v", err, validation)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: updated.Snapshot(nil)}); err != nil {
+		t.Fatal(err)
+	}
+	remoteA := sc.server.all()[0]
+
+	serverB := newFakeGoogleServer()
+	t.Cleanup(serverB.Close)
+	token := "test-access-token"
+	accountB, err := sc.accounts.Create(sc.ctx, &contactsync.Account{Provider: "google", ProviderAccountID: uuid.NewString(), AccessToken: &token, SyncFrequencyMinutes: 5, Status: "connected"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = sc.pool.Exec(context.Background(), "DELETE FROM sync_accounts WHERE id = $1", accountB.ID)
+	})
+	adapterB := &Adapter{cfg: Config{PeopleBaseURL: serverB.URL}, http: http.DefaultClient, accounts: sc.accounts, people: sc.people, links: sc.links, logger: sc.adapter.logger}
+	if err := adapterB.Sync(sc.ctx, *accountB, contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}); err != nil {
+		t.Fatal(err)
+	}
+	sc.server.mutate(remoteA.ResourceName, time.Now().Add(time.Hour), func(p *googlePerson) { p.Names[0].GivenName = "Jonathan" })
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || merged.FirstName != "John" || merged.DisplayNameOverride == nil || *merged.DisplayNameOverride != "Jonathan Doe" {
+		t.Fatalf("merged = %+v: %v", merged, err)
+	}
+	if err := adapterB.Sync(sc.ctx, *accountB, contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}); err != nil {
+		t.Fatal(err)
+	}
+	remoteB := serverB.all()
+	if len(remoteB) != 1 || remoteB[0].Names[0].GivenName != "Jonathan" {
+		t.Fatalf("second account = %+v", remoteB)
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || !after.UpdatedAt.Equal(merged.UpdatedAt) {
+		t.Fatalf("replayed merge did not converge: before=%+v after=%+v err=%v", merged, after, err)
+	}
+}
+
 // --- Scenario 4: modify contact in Contacts ---
 
 func TestScenario_ModifyInContacts(t *testing.T) {

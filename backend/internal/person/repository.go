@@ -83,20 +83,20 @@ func (r *Repository) Create(ctx context.Context, p *Person) (*Person, error) {
 	normalizePersonSlices(p)
 	ownerID, owned := authn.UserID(ctx)
 	const qOwned = `
-		INSERT INTO persons (owner_id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+		INSERT INTO persons (owner_id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels, display_name_override, annotation)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
 		RETURNING id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
-		          created_at, updated_at, deleted_at`
+		          display_name_override, annotation, created_at, updated_at, deleted_at`
 	const qLegacy = `
-		INSERT INTO persons (first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		INSERT INTO persons (first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels, display_name_override, annotation)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 		RETURNING id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
-		          created_at, updated_at, deleted_at`
+		          display_name_override, annotation, created_at, updated_at, deleted_at`
 	var row pgx.Row
 	if owned {
-		row = r.pool.QueryRow(ctx, qOwned, ownerID, p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels)
+		row = r.pool.QueryRow(ctx, qOwned, ownerID, p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels, p.DisplayNameOverride, p.Annotation)
 	} else {
-		row = r.pool.QueryRow(ctx, qLegacy, p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels)
+		row = r.pool.QueryRow(ctx, qLegacy, p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels, p.DisplayNameOverride, p.Annotation)
 	}
 	created, err := scanPerson(row)
 	if err != nil {
@@ -111,7 +111,7 @@ func (r *Repository) Create(ctx context.Context, p *Person) (*Person, error) {
 func (r *Repository) GetByID(ctx context.Context, id uuid.UUID) (*Person, error) {
 	q := `
 		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
-		       created_at, updated_at, deleted_at
+		       display_name_override, annotation, created_at, updated_at, deleted_at
 		FROM persons
 		WHERE id = $1 AND deleted_at IS NULL`
 	args := []any{id}
@@ -139,7 +139,7 @@ func (r *Repository) GetAccessible(ctx context.Context, id uuid.UUID) (*Person, 
 	const q = `
 		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields,
 		       CASE WHEN owner_id = $2 THEN is_favorite ELSE (SELECT ps.is_favorite FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $2) END, labels,
-		       created_at, updated_at, deleted_at, owner_id,
+		       display_name_override, annotation, created_at, updated_at, deleted_at, owner_id,
 		       (SELECT display_name FROM users WHERE id = persons.owner_id) AS owner_display_name
 		FROM persons
 		WHERE id = $1 AND deleted_at IS NULL
@@ -159,7 +159,7 @@ func (r *Repository) GetAccessible(ctx context.Context, id uuid.UUID) (*Person, 
 func (r *Repository) GetDeletedByID(ctx context.Context, id uuid.UUID) (*Person, error) {
 	q := `
 		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
-		       created_at, updated_at, deleted_at
+		       display_name_override, annotation, created_at, updated_at, deleted_at
 		FROM persons
 		WHERE id = $1 AND deleted_at IS NOT NULL`
 	args := []any{id}
@@ -189,13 +189,13 @@ func (r *Repository) List(ctx context.Context, params ListParams) ([]Person, int
 	}
 
 	if params.FirstName != "" {
-		where = append(where, fmt.Sprintf("first_name ILIKE $%d", idx))
+		where = append(where, fmt.Sprintf("(first_name ILIKE $%d OR display_name_override ILIKE $%d)", idx, idx))
 		args = append(args, "%"+params.FirstName+"%")
 		idx++
 	}
 
 	if params.LastName != "" {
-		where = append(where, fmt.Sprintf("last_name ILIKE $%d", idx))
+		where = append(where, fmt.Sprintf("(last_name ILIKE $%d OR display_name_override ILIKE $%d)", idx, idx))
 		args = append(args, "%"+params.LastName+"%")
 		idx++
 	}
@@ -221,7 +221,7 @@ func (r *Repository) List(ctx context.Context, params ListParams) ([]Person, int
 	// Secondary sort on id keeps ordering deterministic across pages.
 	listQ := fmt.Sprintf(`
 		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, %s, labels,
-		       created_at, updated_at, deleted_at, owner_id,
+		       display_name_override, annotation, created_at, updated_at, deleted_at, owner_id,
 		       (SELECT display_name FROM users WHERE id = persons.owner_id) AS owner_display_name
 		FROM persons
 		WHERE %s
@@ -277,7 +277,7 @@ func (r *Repository) ListDeleted(ctx context.Context, params ListParams) ([]Pers
 	}
 	q := fmt.Sprintf(`
 		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
-		       created_at, updated_at, deleted_at
+		       display_name_override, annotation, created_at, updated_at, deleted_at
 		FROM persons WHERE %s
 		ORDER BY %s LIMIT $%d OFFSET $%d`, whereClause, orderBy, idx, idx+1)
 	args = append(args, pageSize, (params.Page-1)*pageSize)
@@ -331,19 +331,19 @@ func (r *Repository) Update(ctx context.Context, id uuid.UUID, p *Person) (*Pers
 		UPDATE persons
 		SET first_name = $2, middle_names = $3, last_name = $4,
 		    suffix = $5, display_name = $6, nickname = $7, pronouns = $8, birthdate = $9,
-		    emails = $10, phone_numbers = $11, addresses = $12, organization = $13, notes = $14, custom_fields = $15, is_favorite = CASE WHEN $18 THEN $16 ELSE is_favorite END, labels = $17, updated_at = now()
+		    emails = $10, phone_numbers = $11, addresses = $12, organization = $13, notes = $14, custom_fields = $15, is_favorite = CASE WHEN $18 THEN $16 ELSE is_favorite END, labels = $17, display_name_override = $19, annotation = $20, updated_at = now()
 		WHERE id = $1 AND deleted_at IS NULL
 		RETURNING id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
-		          created_at, updated_at, deleted_at`
-	args := []any{id, p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels, p.FavoriteSet && isOwner}
+		          display_name_override, annotation, created_at, updated_at, deleted_at`
+	args := []any{id, p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels, p.FavoriteSet && isOwner, p.DisplayNameOverride, p.Annotation}
 	if p.ExpectedUpdatedAt != nil {
-		q = strings.Replace(q, "WHERE id = $1 AND deleted_at IS NULL", "WHERE id = $1 AND deleted_at IS NULL AND updated_at = $19", 1)
+		q = strings.Replace(q, "WHERE id = $1 AND deleted_at IS NULL", "WHERE id = $1 AND deleted_at IS NULL AND updated_at = $21", 1)
 		args = append(args, *p.ExpectedUpdatedAt)
 	}
 	if viewerOK {
-		ownerPlaceholder := "$19"
+		ownerPlaceholder := "$21"
 		if p.ExpectedUpdatedAt != nil {
-			ownerPlaceholder = "$20"
+			ownerPlaceholder = "$22"
 		}
 		q = strings.Replace(q, "WHERE id = $1", "WHERE id = $1 AND (owner_id = "+ownerPlaceholder+" OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = "+ownerPlaceholder+"))", 1)
 		args = append(args, viewerID)
@@ -642,7 +642,7 @@ func scanPerson(s scanner) (*Person, error) {
 	if err := s.Scan(
 		&p.ID, &p.FirstName, &p.MiddleNames, &p.LastName, &p.Suffix, &p.DisplayName,
 		&p.Nickname, &p.Pronouns, &p.Birthdate, &p.Emails, &p.PhoneNumbers, &p.Addresses, &p.Organization, &p.Notes,
-		&p.CustomFields, &p.IsFavorite, &p.Labels, &p.CreatedAt, &p.UpdatedAt, &p.DeletedAt,
+		&p.CustomFields, &p.IsFavorite, &p.Labels, &p.DisplayNameOverride, &p.Annotation, &p.CreatedAt, &p.UpdatedAt, &p.DeletedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -661,7 +661,7 @@ func scanPersonAccessible(s scanner) (*Person, error) {
 	if err := s.Scan(
 		&p.ID, &p.FirstName, &p.MiddleNames, &p.LastName, &p.Suffix, &p.DisplayName,
 		&p.Nickname, &p.Pronouns, &p.Birthdate, &p.Emails, &p.PhoneNumbers, &p.Addresses, &p.Organization, &p.Notes,
-		&p.CustomFields, &p.IsFavorite, &p.Labels, &p.CreatedAt, &p.UpdatedAt, &p.DeletedAt,
+		&p.CustomFields, &p.IsFavorite, &p.Labels, &p.DisplayNameOverride, &p.Annotation, &p.CreatedAt, &p.UpdatedAt, &p.DeletedAt,
 		&p.OwnerID, &ownerDisplayName,
 	); err != nil {
 		return nil, err
