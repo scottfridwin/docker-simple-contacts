@@ -27,6 +27,26 @@ func TestValidateCreateValid(t *testing.T) {
 	}
 }
 
+func TestValidateCreateBusinessName(t *testing.T) {
+	tests := []struct {
+		name      string
+		org       *contactsync.Organization
+		wantError bool
+	}{
+		{name: "business", org: &contactsync.Organization{Name: "Shop"}},
+		{name: "blank", org: &contactsync.Organization{Name: "  ", Title: "Manager"}, wantError: true},
+		{name: "too long", org: &contactsync.Organization{Name: strings.Repeat("x", MaxOrgFieldLength+1)}, wantError: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			errs := ValidateCreate(CreateInput{Organization: tt.org})
+			if errs.HasErrors() != tt.wantError {
+				t.Fatalf("validation errors = %v, wantError=%v", errs, tt.wantError)
+			}
+		})
+	}
+}
+
 func TestValidateUpdateNilFirstNameTreatedAsEmpty(t *testing.T) {
 	errs := ValidateUpdate(UpdateInput{FirstNameSet: true, LastNameSet: true})
 	if !errs.HasErrors() {
@@ -261,8 +281,8 @@ func TestSanitizeLabelsForSyncEnforcesMaxCount(t *testing.T) {
 
 func TestValidateUpdateFields(t *testing.T) {
 	empty := ""
-	if errs := ValidateUpdate(UpdateInput{FirstName: &empty, FirstNameSet: true}); !errs.HasErrors() {
-		t.Error("expected error for empty first_name on update")
+	if errs := ValidateUpdate(UpdateInput{FirstName: &empty, FirstNameSet: true}); errs.HasErrors() {
+		t.Errorf("empty first name must be validated against the resulting contact: %s", errs.Error())
 	}
 	valid := "Ok"
 	if errs := ValidateUpdate(UpdateInput{FirstName: &valid, FirstNameSet: true}); errs.HasErrors() {
@@ -339,16 +359,23 @@ func TestValidateNotes(t *testing.T) {
 }
 
 func TestDeriveDisplayName(t *testing.T) {
-	got := DeriveDisplayName("Scott", []string{"A", "B"}, "Fridlund", nil)
+	got := DeriveDisplayName("Scott", []string{"A", "B"}, "Fridlund", nil, nil)
 	if got != "Scott A B Fridlund" {
 		t.Errorf("DeriveDisplayName = %q", got)
 	}
-	if got := DeriveDisplayName("Scott", nil, "Fridlund", nil); got != "Scott Fridlund" {
+	if got := DeriveDisplayName("Scott", nil, "Fridlund", nil, nil); got != "Scott Fridlund" {
 		t.Errorf("DeriveDisplayName = %q", got)
 	}
 	suffix := "Neighbor"
-	if got := DeriveDisplayName("Bob", nil, "", &suffix); got != "Bob (Neighbor)" {
+	if got := DeriveDisplayName("Bob", nil, "", &suffix, nil); got != "Bob (Neighbor)" {
 		t.Errorf("DeriveDisplayName = %q", got)
+	}
+	org := &contactsync.Organization{Name: "Bob's Plumbing"}
+	if got := DeriveDisplayName("", nil, "", nil, org); got != "Bob's Plumbing" {
+		t.Errorf("organization display name = %q", got)
+	}
+	if got := DeriveDisplayName("Bob", nil, "", nil, org); got != "Bob" {
+		t.Errorf("personal display name = %q", got)
 	}
 }
 

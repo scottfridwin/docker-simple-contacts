@@ -107,7 +107,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Person, Validati
 		MiddleNames:  middleNames,
 		LastName:     in.LastName,
 		Suffix:       in.Suffix,
-		DisplayName:  DeriveDisplayName(in.FirstName, middleNames, in.LastName, in.Suffix),
+		DisplayName:  DeriveDisplayName(in.FirstName, middleNames, in.LastName, in.Suffix, in.Organization),
 		Nickname:     in.Nickname,
 		Pronouns:     in.Pronouns,
 		Birthdate:    in.Birthdate,
@@ -165,6 +165,9 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*Pe
 
 	before := *current
 	applyUpdate(current, in)
+	if errs := validateContactName(current.FirstName, current.Organization); errs.HasErrors() {
+		return nil, errs, nil
+	}
 	if reflect.DeepEqual(before, *current) {
 		// A no-op edit (every field already matches) must not bump
 		// updated_at or raise a sync job. Without this, a remote-triggered
@@ -512,7 +515,7 @@ func applyUpdate(current *Person, in UpdateInput) {
 		current.IsFavorite = *in.IsFavorite
 	}
 	// Always re-derive display name from current name parts.
-	current.DisplayName = DeriveDisplayName(current.FirstName, current.MiddleNames, current.LastName, current.Suffix)
+	current.DisplayName = DeriveDisplayName(current.FirstName, current.MiddleNames, current.LastName, current.Suffix, current.Organization)
 }
 
 func (s *Service) notify(ctx context.Context, kind contactsync.ChangeKind, p *Person) {

@@ -569,7 +569,7 @@ components:
           nullable: true
     CreatePersonInput:
       type: object
-      required: [first_name]
+      description: Requires a non-blank first_name or organization.name.
       properties:
         first_name: { type: string, maxLength: 255 }
         middle_names:
@@ -601,6 +601,7 @@ components:
         is_favorite: { type: boolean, default: false }
     UpdatePersonInput:
       type: object
+      description: The resulting contact must have a non-blank first_name or organization.name.
       properties:
         first_name: { type: string, maxLength: 255 }
         middle_names:

@@ -1124,6 +1124,9 @@ func (a *Adapter) remoteContactDeleted(ctx context.Context, session contactsync.
 // one) or absent match returns false, leaving the caller to create a new
 // Person as before.
 func (a *Adapter) findUnlinkedMatch(ctx context.Context, accountID uuid.UUID, remoteModel person.CreateInput) (*person.Person, bool) {
+	if strings.TrimSpace(remoteModel.FirstName) == "" || strings.TrimSpace(remoteModel.LastName) == "" {
+		return nil, false
+	}
 	matches, err := a.people.FindByExactName(ctx, remoteModel.FirstName, remoteModel.LastName)
 	if err != nil || len(matches) == 0 {
 		a.logger.Info("google sync findUnlinkedMatch: no name matches", "account_id", accountID, "match_count", len(matches), "err", err)
@@ -1559,13 +1562,15 @@ func remoteToLocal(record contactsync.ProviderRecord) (person.CreateInput, *uuid
 	firstName := fieldString(record.Record.Fields, "first_name")
 	middleNames := fieldStrings(record.Record.Fields, "middle_names")
 	lastName := fieldString(record.Record.Fields, "last_name")
+	organization := fieldOrganization(record.Record.Fields, "organization")
 	phoneNumbers := fieldLabeledValues(record.Record.Fields, "phone_numbers")
 	emails := fieldLabeledValues(record.Record.Fields, "emails")
 	addresses := fieldAddresses(record.Record.Fields, "addresses")
-	if firstName == "" {
+	hasOrganizationName := organization != nil && strings.TrimSpace(organization.Name) != ""
+	if firstName == "" && !hasOrganizationName {
 		firstName = "Unknown"
 	}
-	if lastName == "" {
+	if lastName == "" && !hasOrganizationName {
 		lastName = "Unknown"
 	}
 	create := person.CreateInput{
@@ -1575,7 +1580,7 @@ func remoteToLocal(record contactsync.ProviderRecord) (person.CreateInput, *uuid
 		PhoneNumbers: normalizeLabeledValues(phoneNumbers, 10, 50),
 		Emails:       normalizeLabeledValues(emails, 10, 254),
 		Addresses:    addresses,
-		Organization: fieldOrganization(record.Record.Fields, "organization"),
+		Organization: organization,
 		CustomFields: person.SanitizeCustomFieldsForSync(fieldCustomFields(record.Record.Fields, "custom_fields")),
 		Labels:       person.SanitizeLabelsForSync(fieldStrings(record.Record.Fields, "labels")),
 		IsFavorite:   fieldBool(record.Record.Fields, "is_favorite"),
@@ -2191,10 +2196,12 @@ func toGooglePerson(record contactsync.Record, etag string) googlePerson {
 	firstName := fieldString(record.Fields, "first_name")
 	middleNames := fieldStrings(record.Fields, "middle_names")
 	lastName := fieldString(record.Fields, "last_name")
-	if firstName == "" {
+	org := fieldOrganization(record.Fields, "organization")
+	hasOrganizationName := org != nil && strings.TrimSpace(org.Name) != ""
+	if firstName == "" && !hasOrganizationName {
 		firstName = "Unknown"
 	}
-	if lastName == "" {
+	if lastName == "" && !hasOrganizationName {
 		lastName = "Unknown"
 	}
 	middleName := ""
@@ -2228,7 +2235,7 @@ func toGooglePerson(record contactsync.Record, etag string) googlePerson {
 		})
 	}
 	var organizations []googleOrganization
-	if org := fieldOrganization(record.Fields, "organization"); org != nil {
+	if org != nil {
 		organizations = []googleOrganization{{Name: org.Name, Title: org.Title, Department: org.Department}}
 	}
 	var biographies []googleBiography
@@ -2267,15 +2274,19 @@ func toGooglePerson(record contactsync.Record, etag string) googlePerson {
 	for _, rel := range relations {
 		relationValues = append(relationValues, googleRelation{Person: rel.Value, Type: rel.Label})
 	}
-	return googlePerson{
-		ResourceName: record.ExternalID,
-		ETag:         etag,
-		Names: []googleName{{
+	var names []googleName
+	if firstName != "" || middleName != "" || lastName != "" || suffix != "" {
+		names = []googleName{{
 			GivenName:       firstName,
 			MiddleName:      middleName,
 			FamilyName:      lastName,
 			HonorificSuffix: suffix,
-		}},
+		}}
+	}
+	return googlePerson{
+		ResourceName:   record.ExternalID,
+		ETag:           etag,
+		Names:          names,
 		Nicknames:      nicknames,
 		EmailAddresses: emailValues,
 		PhoneNumbers:   phoneValues,

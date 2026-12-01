@@ -185,10 +185,12 @@ authenticated Authentik subject.
 
 A `Person` has:
 
-- `id` (server-generated UUID), `first_name` (required), `last_name` (optional)
+- `id` (server-generated UUID), `first_name` and `last_name` (optional;
+  either `first_name` or `organization.name` must be non-blank)
 - `middle_names` (optional ordered array of strings)
 - `suffix` (optional name suffix/context, synchronized with Google's `honorificSuffix`)
-- `display_name` (optional; derived from the name parts when blank)
+- `display_name` (read-only; derived from the name parts, or from the
+  organization name when there is no personal name)
 - `nickname`, `pronouns` (optional strings)
 - `birthdate` (optional ISO-8601 date string, `YYYY-MM-DD`)
 - `emails` (optional array of labeled entries, max 10: `{label, value}`, value
@@ -212,6 +214,11 @@ A `Person` has:
 - `owner_display_name` (read-only, optional) - set only when `is_owner` is
   `false`, showing who shared the contact
 - `created_at`, `updated_at`, `deleted_at` (soft delete)
+
+For a business, enter its name in Company and leave the personal names blank.
+Google sync uses its organization name; existing unlinked business contacts
+are not automatically matched by name, so independently created copies can
+remain separate.
 
 **Custom fields policy:** any non-empty, printable key (case-sensitive, no
 format requirement) up to 64 chars; scalar values of type string, number, or

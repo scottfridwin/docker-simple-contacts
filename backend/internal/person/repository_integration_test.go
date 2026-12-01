@@ -106,6 +106,24 @@ func TestRepositoryCRUD(t *testing.T) {
 	}
 }
 
+func TestBusinessContactPersistence(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+	svc := NewService(NewRepository(pool))
+	created, validation, err := svc.Create(ctx, CreateInput{
+		Organization: &contactsync.Organization{Name: "Bob's Plumbing"},
+		PhoneNumbers: []contactsync.LabeledValue{{Value: "555-0100"}},
+	})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("create business: validation=%v err=%v", validation, err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM persons WHERE id = $1", created.ID) })
+	got, err := svc.Get(ctx, created.ID)
+	if err != nil || got.FirstName != "" || got.LastName != "" || got.DisplayName != "Bob's Plumbing" || got.Organization == nil || got.Organization.Name != "Bob's Plumbing" || len(got.PhoneNumbers) != 1 {
+		t.Fatalf("stored business = %+v, err=%v", got, err)
+	}
+}
+
 func TestPhotoRevisionProtectsConcurrentReplacementAndAuthorization(t *testing.T) {
 	pool := newTestPool(t)
 	repo := NewRepository(pool)

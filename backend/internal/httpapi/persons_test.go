@@ -505,6 +505,32 @@ func TestCreatePersonSuccess(t *testing.T) {
 	}
 }
 
+func TestBusinessContactCreateAndUpdateValidation(t *testing.T) {
+	h, _ := testRouter()
+	rec := doJSON(t, h, http.MethodPost, "/api/v1/persons", map[string]any{
+		"organization": map[string]string{"name": "Bob's Plumbing"},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var p person.Person
+	if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.FirstName != "" || p.DisplayName != "Bob's Plumbing" {
+		t.Fatalf("created contact = %+v", p)
+	}
+	path := "/api/v1/persons/" + p.ID.String()
+	rec = doJSON(t, h, http.MethodPatch, path, map[string]any{"organization": nil})
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("clearing organization status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, h, http.MethodPatch, path, map[string]any{"first_name": "Bob", "organization": nil})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("converting contact status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestCreatePersonValidationError(t *testing.T) {
 	h, _ := testRouter()
 	rec := doJSON(t, h, http.MethodPost, "/api/v1/persons", map[string]any{"first_name": ""})

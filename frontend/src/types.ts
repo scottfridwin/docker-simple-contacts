@@ -106,7 +106,7 @@ export interface GoogleOAuthBeginResponse {
 }
 
 export interface CreatePersonInput {
-  first_name: string;
+  first_name?: string;
   middle_names?: string[];
   last_name: string;
   suffix?: string;

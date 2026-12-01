@@ -1247,6 +1247,39 @@ func TestServiceUpdateRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestServiceBusinessContact(t *testing.T) {
+	ctx := context.Background()
+	svc := NewService(newMemStore())
+	org := &contactsync.Organization{Name: "Bob's Plumbing"}
+	created, validation, err := svc.Create(ctx, CreateInput{Organization: org})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("create business: validation=%v err=%v", validation, err)
+	}
+	if created.FirstName != "" || created.LastName != "" || created.DisplayName != org.Name {
+		t.Fatalf("created business: %+v", created)
+	}
+
+	renamed := &contactsync.Organization{Name: "Bob's Heating"}
+	updated, validation, err := svc.Update(ctx, created.ID, UpdateInput{Organization: renamed, OrganizationSet: true})
+	if err != nil || validation.HasErrors() || updated.DisplayName != renamed.Name {
+		t.Fatalf("rename business: person=%+v validation=%v err=%v", updated, validation, err)
+	}
+	_, validation, err = svc.Update(ctx, created.ID, UpdateInput{OrganizationSet: true})
+	if err != nil || !validation.HasErrors() {
+		t.Fatalf("clearing only name: validation=%v err=%v", validation, err)
+	}
+	first := "Bob"
+	updated, validation, err = svc.Update(ctx, created.ID, UpdateInput{FirstName: &first, FirstNameSet: true, OrganizationSet: true})
+	if err != nil || validation.HasErrors() || updated.DisplayName != "Bob" || updated.Organization != nil {
+		t.Fatalf("convert to person: person=%+v validation=%v err=%v", updated, validation, err)
+	}
+	empty := ""
+	updated, validation, err = svc.Update(ctx, created.ID, UpdateInput{FirstName: &empty, FirstNameSet: true, Organization: org, OrganizationSet: true})
+	if err != nil || validation.HasErrors() || updated.DisplayName != org.Name {
+		t.Fatalf("convert to business: person=%+v validation=%v err=%v", updated, validation, err)
+	}
+}
+
 // TestSnapshotClonesNonEmptyCustomFields guards the non-empty branch of
 // cloneMap (the empty-map branch is already covered by other tests).
 func TestServicePersonPhotoMethods(t *testing.T) {
@@ -1420,7 +1453,7 @@ func TestPersonSnapshotAndUpdateHelpers(t *testing.T) {
 		LastName:     "Lovelace",
 		CustomFields: map[string]any{"a": "b", "n": float64(42)},
 	}
-	if got := DeriveDisplayName(p.FirstName, p.MiddleNames, p.LastName, p.Suffix); got != "Ada Byron King Lovelace" {
+	if got := DeriveDisplayName(p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.Organization); got != "Ada Byron King Lovelace" {
 		t.Fatalf("DeriveDisplayName = %q", got)
 	}
 	snapshot := p.Snapshot(nil)

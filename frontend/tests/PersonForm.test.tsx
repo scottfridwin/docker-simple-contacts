@@ -23,15 +23,29 @@ function makePerson(overrides: Partial<Person> = {}): Person {
 }
 
 describe('PersonForm', () => {
-  it('requires first name', async () => {
+  it('requires a first name or company name', async () => {
     const onSubmit = vi.fn();
     render(<PersonForm onSubmit={onSubmit} onCancel={() => {}} />);
 
     await userEvent.click(screen.getByRole('button', { name: /save/i }));
 
     expect(onSubmit).not.toHaveBeenCalled();
-    expect(screen.getByText(/first name is required/i)).toBeInTheDocument();
+    expect(screen.getByText(/first name or company name is required/i)).toBeInTheDocument();
     expect(screen.queryByText(/last name is required/i)).not.toBeInTheDocument();
+  });
+
+  it('submits a business without a personal name', async () => {
+    const onSubmit = vi.fn();
+    render(<PersonForm onSubmit={onSubmit} onCancel={() => {}} />);
+    await userEvent.type(screen.getByLabelText('Company'), "Bob's Plumbing");
+    await userEvent.click(screen.getByRole('button', { name: /save/i }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        first_name: '',
+        last_name: '',
+        organization: { name: "Bob's Plumbing", title: '', department: '' },
+      }),
+    );
   });
 
   it('allows a missing last name and uses the suffix as context', async () => {
