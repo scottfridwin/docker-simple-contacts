@@ -55,7 +55,7 @@ Decision needed: exact standard fields and required/optional flags.
 
 Recommended default field set:
 - id (server-generated UUID, required)
-- first_name (required)
+- first_name (optional if organization.name is non-blank)
 - last_name (optional)
 - display_name (optional, derived fallback allowed)
 - primary_email (optional)
@@ -76,8 +76,7 @@ Selected standard fields:
 
 Required fields:
 - id
-- first_name
-- last_name
+- first_name or organization.name (at least one must be non-blank)
 - created_at
 - updated_at
 
@@ -318,7 +317,7 @@ Copy completed values here so the coding agent has a compact, unambiguous input 
 
 - Backend HTTP stack: Option A (Go net/http + lightweight router)
 - Frontend framework: Option A (React + Vite)
-- Standard Person fields (required and optional): id (required), first_name (required), last_name (optional), middle_names (optional ordered array), display_name (optional, derived fallback), custom_fields (optional JSONB), created_at (required), updated_at (required)
+- Standard Person fields (required and optional): id (required), first_name (optional if organization.name is non-blank), last_name (optional), middle_names (optional ordered array), display_name (derived from personal name, or organization name if no personal name), custom_fields (optional JSONB), created_at (required), updated_at (required)
 - Custom fields policy: snake_case keys; value types string/number/boolean/date; max 64 fields; max key length 64; max string length 1024
 - Delete behavior: Soft delete (deleted_at) with recycle-bin behavior; temporary default purge after 30 days
 - Search/filter scope: Option A (basic filtering + sort + pagination)

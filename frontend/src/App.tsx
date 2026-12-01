@@ -447,7 +447,9 @@ export default function App() {
         organization:
           values.organization.name || values.organization.title || values.organization.department
             ? values.organization
-            : undefined,
+            : view.mode === 'edit'
+              ? null
+              : undefined,
         notes: values.notes || undefined,
         custom_fields: values.custom_fields,
         labels: values.labels,

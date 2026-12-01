@@ -120,7 +120,7 @@ type ListParams struct {
 // DeriveDisplayName builds a display name from the name parts when the caller
 // does not supply one. Middle names are joined in order, and a suffix is shown
 // as context when no last name is available.
-func DeriveDisplayName(firstName string, middleNames []string, lastName string, suffix *string) string {
+func DeriveDisplayName(firstName string, middleNames []string, lastName string, suffix *string, org *contactsync.Organization) string {
 	parts := make([]string, 0, len(middleNames)+2)
 	if firstName != "" {
 		parts = append(parts, firstName)
@@ -134,6 +134,9 @@ func DeriveDisplayName(firstName string, middleNames []string, lastName string, 
 		parts = append(parts, lastName)
 	}
 	displayName := strings.Join(parts, " ")
+	if strings.TrimSpace(displayName) == "" && org != nil {
+		return strings.TrimSpace(org.Name)
+	}
 	if lastName == "" && suffix != nil && strings.TrimSpace(*suffix) != "" {
 		displayName += " (" + strings.TrimSpace(*suffix) + ")"
 	}

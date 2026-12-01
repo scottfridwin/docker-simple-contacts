@@ -55,9 +55,10 @@ docs/design/            authoritative design documents
 
 ## Non-negotiable decisions (v1)
 
-- **Person fields**: `id` (UUID), `first_name`, `last_name` required;
+- **Person fields**: `id` (UUID); either `first_name` or `organization.name` is required;
+  `last_name` is optional;
   `middle_names` (ordered string array), `display_name` (always derived from name
-  parts — not settable), `nickname`, `pronouns`, `birthdate` (ISO-8601 date string,
+  parts or organization name for a business — not settable), `nickname`, `pronouns`, `birthdate` (ISO-8601 date string,
   YYYY-MM-DD), `emails` (ordered array of labeled entries, max 10:
   `{label, value}`, value must be a valid email address ≤ 254 chars),
   `phone_numbers` (ordered array of labeled entries, max 10: `{label, value}`,

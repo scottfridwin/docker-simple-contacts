@@ -662,6 +662,53 @@ func findPersonByName(t *testing.T, people []person.Person, first, last string) 
 	return person.Person{}, false
 }
 
+func TestScenario_BusinessContactsSync(t *testing.T) {
+	sc := newScenario(t)
+	local, validation, err := sc.people.Create(sc.ctx, person.CreateInput{
+		Organization: &contactsync.Organization{Name: "Bob's Plumbing"},
+	})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("create local business: validation=%v err=%v", validation, err)
+	}
+	t.Cleanup(func() { _, _ = sc.pool.Exec(context.Background(), "DELETE FROM persons WHERE id = $1", local.ID) })
+	remoteID := sc.server.seed(googlePerson{Organizations: []googleOrganization{{Name: "Bob's Plumbing"}}})
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	people, total, err := sc.people.List(sc.ctx, person.ListParams{Page: 1, PageSize: 100})
+	if err != nil || total != 2 {
+		t.Fatalf("expected two distinct businesses, got %d: %+v, err=%v", total, people, err)
+	}
+	var imported person.Person
+	for _, p := range people {
+		if p.ID != local.ID {
+			imported = p
+		}
+	}
+	t.Cleanup(func() { _, _ = sc.pool.Exec(context.Background(), "DELETE FROM persons WHERE id = $1", imported.ID) })
+	if imported.DisplayName != "Bob's Plumbing" || imported.FirstName != "" || imported.LastName != "" {
+		t.Fatalf("imported business = %+v", imported)
+	}
+	link, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID)
+	if err != nil {
+		t.Fatalf("local export link: %v", err)
+	}
+	exported, ok := sc.server.get(link.RemoteID)
+	if !ok || len(exported.Names) != 0 || len(exported.Organizations) != 1 || exported.Organizations[0].Name != "Bob's Plumbing" {
+		t.Fatalf("exported business = %+v, exists=%v", exported, ok)
+	}
+	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
+		p.Organizations[0].Name = "Bob's Heating"
+	})
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("incremental sync: %v", err)
+	}
+	updated, err := sc.people.Get(sc.ctx, imported.ID)
+	if err != nil || updated.DisplayName != "Bob's Heating" || updated.FirstName != "" {
+		t.Fatalf("renamed business = %+v, err=%v", updated, err)
+	}
+}
+
 // --- Scenario 1: new contact added in Google ---
 
 func TestScenario_NewContactInGoogle(t *testing.T) {

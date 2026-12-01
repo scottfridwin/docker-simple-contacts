@@ -307,6 +307,27 @@ func TestMultipleMiddleNamesRoundTripThroughGoogle(t *testing.T) {
 	}
 }
 
+func TestBusinessContactGoogleRoundTrip(t *testing.T) {
+	org := &contactsync.Organization{Name: "Bob's Plumbing"}
+	record := personToRecord(person.Person{Organization: org}, "")
+	out := toGooglePerson(record, "")
+	if len(out.Names) != 0 || len(out.Organizations) != 1 || out.Organizations[0].Name != org.Name {
+		t.Fatalf("Google business = %+v", out)
+	}
+	imported := toProviderRecord(out, nil)
+	create, _ := remoteToLocal(imported)
+	if create.FirstName != "" || create.LastName != "" || create.Organization == nil || create.Organization.Name != org.Name {
+		t.Fatalf("imported business = %+v", create)
+	}
+	if errs := person.ValidateCreate(create); errs.HasErrors() {
+		t.Fatalf("imported business invalid: %v", errs)
+	}
+	adapter := &Adapter{people: &stubPersonService{t: t}}
+	if match, ok := adapter.findUnlinkedMatch(context.Background(), uuid.New(), create); ok || match != nil {
+		t.Fatalf("business unexpectedly matched: %+v", match)
+	}
+}
+
 // TestFieldAwareUpdateIncludesNicknameAndBirthdate guards a real sync gap:
 // nickname and birthdate were mapped on contact creation but never on a
 // later reconcileExisting "remote wins" merge, so editing either field

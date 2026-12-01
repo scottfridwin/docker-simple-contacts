@@ -302,7 +302,8 @@ export function PersonForm({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const nextErrors: Record<string, string> = {};
-    if (!firstName.trim()) nextErrors.first_name = 'First name is required';
+    if (!firstName.trim() && !orgName.trim())
+      nextErrors.first_name = 'First name or company name is required';
 
     const { fields, errors: draftErrors } = buildCustomFields(drafts);
     setFieldErrors(draftErrors);
@@ -372,13 +373,9 @@ export function PersonForm({
       )}
 
       <div className="field">
-        <label htmlFor="first_name">First name *</label>
-        <input
-          id="first_name"
-          value={firstName}
-          onChange={(e) => setFirstName(e.target.value)}
-          aria-required="true"
-        />
+        <label htmlFor="first_name">First name</label>
+        <input id="first_name" value={firstName} onChange={(e) => setFirstName(e.target.value)} />
+        <small>Enter a first name or a company name.</small>
         {combinedErrors.first_name && <span className="error">{combinedErrors.first_name}</span>}
       </div>
 

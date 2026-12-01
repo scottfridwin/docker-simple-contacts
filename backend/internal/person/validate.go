@@ -57,7 +57,9 @@ func (v ValidationErrors) HasErrors() bool { return len(v) > 0 }
 // ValidateCreate validates a create payload.
 func ValidateCreate(in CreateInput) ValidationErrors {
 	var errs ValidationErrors
-	errs = append(errs, validateRequiredName("first_name", in.FirstName)...)
+	errs = append(errs, validateOptionalShortField("first_name", in.FirstName)...)
+	errs = append(errs, validateOptionalShortField("last_name", in.LastName)...)
+	errs = append(errs, validateContactName(in.FirstName, in.Organization)...)
 	errs = append(errs, validateMiddleNames(in.MiddleNames)...)
 	if in.Nickname != nil {
 		errs = append(errs, validateOptionalShortField("nickname", *in.Nickname)...)
@@ -89,7 +91,11 @@ func ValidateCreate(in CreateInput) ValidationErrors {
 func ValidateUpdate(in UpdateInput) ValidationErrors {
 	var errs ValidationErrors
 	if in.FirstNameSet {
-		errs = append(errs, validateRequiredName("first_name", derefString(in.FirstName))...)
+		if in.FirstName == nil {
+			errs = append(errs, ValidationError{Field: "first_name", Message: "must be a string"})
+		} else {
+			errs = append(errs, validateOptionalShortField("first_name", *in.FirstName)...)
+		}
 	}
 	if in.LastNameSet {
 		errs = append(errs, validateOptionalShortField("last_name", derefString(in.LastName))...)
@@ -133,13 +139,9 @@ func ValidateUpdate(in UpdateInput) ValidationErrors {
 	return errs
 }
 
-func validateRequiredName(field, value string) ValidationErrors {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return ValidationErrors{{Field: field, Message: "is required"}}
-	}
-	if len(trimmed) > MaxNameLength {
-		return ValidationErrors{{Field: field, Message: fmt.Sprintf("must be at most %d characters", MaxNameLength)}}
+func validateContactName(firstName string, org *contactsync.Organization) ValidationErrors {
+	if strings.TrimSpace(firstName) == "" && (org == nil || strings.TrimSpace(org.Name) == "") {
+		return ValidationErrors{{Field: "first_name", Message: "first name or organization name is required"}}
 	}
 	return nil
 }
