@@ -403,7 +403,7 @@ func TestCrossOwnerRelationships(t *testing.T) {
 			t.Fatalf("owner-scoped sync jobs = %d, want %d: %v", count, want, err)
 		}
 	}
-	assertJobs(2)
+	assertJobs(4)
 	for _, tc := range []struct {
 		ctx  context.Context
 		id   uuid.UUID
@@ -432,7 +432,7 @@ func TestCrossOwnerRelationships(t *testing.T) {
 	if err := repo.DeleteShare(ctxA, a.ID, shareA.ID); err != nil {
 		t.Fatal(err)
 	}
-	assertJobs(4)
+	assertJobs(6)
 	for _, tc := range []struct {
 		ctx context.Context
 		id  uuid.UUID
@@ -444,27 +444,74 @@ func TestCrossOwnerRelationships(t *testing.T) {
 	if _, err := repo.CreateShare(ctxA, a.ID, "cross-rel-b@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	assertJobs(6)
+	assertJobs(8)
 	if views, err := repo.ListRelationships(ctxB, b.ID); err != nil || len(views) != 1 {
 		t.Fatalf("relationship not restored after re-share: %+v, %v", views, err)
 	}
 	if err := repo.DeleteShareByRecipient(ctxB, a.ID); err != nil {
 		t.Fatal(err)
 	}
-	assertJobs(8)
+	assertJobs(10)
 	if views, err := repo.ListRelationships(ctxB, b.ID); err != nil || len(views) != 0 {
 		t.Fatalf("relationship visible after recipient leaves: %+v, %v", views, err)
 	}
 	if _, err := repo.CreateShare(ctxA, a.ID, "cross-rel-b@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	assertJobs(10)
+	assertJobs(12)
 	if err := repo.DeleteRelationship(ctxB, b.ID, rel.ID); err != nil {
 		t.Fatalf("delete from reverse side: %v", err)
 	}
-	assertJobs(12)
+	assertJobs(14)
 	if views, err := repo.ListRelationships(ctxA, a.ID); err != nil || len(views) != 0 {
 		t.Fatalf("relationship remains after reverse delete: %+v, %v", views, err)
+	}
+}
+
+func TestCreateShareQueuesSyncWithoutRelationships(t *testing.T) {
+	pool := newTestPool(t)
+	repo := NewRepository(pool)
+	ctx := context.Background()
+	owner := createTestUser(t, context.Background(), pool, "share-sync-owner-"+uuid.NewString())
+	recipient := createTestUser(t, context.Background(), pool, "share-sync-recipient-"+uuid.NewString())
+	ownerCtx := authn.WithUserID(ctx, owner)
+	contact, err := repo.Create(ownerCtx, &Person{
+		FirstName: "Shared", LastName: "Contact", DisplayName: "Shared Contact",
+		CustomFields: map[string]any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, `DELETE FROM persons WHERE id=$1`, contact.ID) })
+
+	var email string
+	if err := pool.QueryRow(ctx, `SELECT email FROM users WHERE id=$1`, recipient).Scan(&email); err != nil {
+		t.Fatal(err)
+	}
+	var before int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM sync_jobs WHERE owner_id=$1 AND person_id=$2`, owner, contact.ID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateShare(ownerCtx, contact.ID, email); err != nil {
+		t.Fatalf("creating share: %v", err)
+	}
+
+	var after int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM sync_jobs WHERE owner_id=$1 AND person_id=$2`, owner, contact.ID).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before+1 {
+		t.Fatalf("share created %d jobs, want exactly one new job", after-before)
+	}
+	var kind, status, displayName string
+	if err := pool.QueryRow(ctx, `
+		SELECT kind, status, snapshot->>'display_name'
+		FROM sync_jobs WHERE owner_id=$1 AND person_id=$2
+		ORDER BY created_at DESC LIMIT 1`, owner, contact.ID).Scan(&kind, &status, &displayName); err != nil {
+		t.Fatalf("loading share sync job: %v", err)
+	}
+	if kind != string(contactsync.ChangeKindUpdated) || status != string(contactsync.JobStatusPending) || displayName != contact.DisplayName {
+		t.Fatalf("share sync job = kind %q status %q display name %q", kind, status, displayName)
 	}
 }
 

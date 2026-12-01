@@ -466,7 +466,9 @@ relationships need to be supported, we can add more as the app evolves").
   contact itself. Only an owner can manage relationships on their contact;
   either owner can remove the shared link. Revoking or leaving either share
   hides the link on both sides; re-sharing makes the retained link visible
-  again. Share and relationship changes queue sync for both owned contacts.
+  again. Creating a share queues the shared contact for sync; the runner fans
+  that job out to connected accounts belonging to its current share recipients.
+  Relationship changes queue sync for both linked contacts.
   Revocation cannot recall data already copied outside the application.
 - Google stores a relationship as a name rather than a local contact ID.
   Import preserves cross-owner links and avoids re-adding a matching name.

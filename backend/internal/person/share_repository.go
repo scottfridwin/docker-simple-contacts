@@ -100,7 +100,7 @@ func (r *Repository) CreateShare(ctx context.Context, personID uuid.UUID, email 
 		}
 		return nil, fmt.Errorf("creating share: %w", err)
 	}
-	if err := enqueueShareRelationshipChanges(ctx, tx, personID, recipientID); err != nil {
+	if err := enqueueShareSyncChanges(ctx, tx, personID, recipientID, true); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -164,7 +164,7 @@ func (r *Repository) DeleteShare(ctx context.Context, personID, shareID uuid.UUI
 	if err != nil {
 		return fmt.Errorf("deleting share: %w", err)
 	}
-	if err := enqueueShareRelationshipChanges(ctx, tx, personID, recipientID); err != nil {
+	if err := enqueueShareSyncChanges(ctx, tx, personID, recipientID, false); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -201,7 +201,7 @@ func (r *Repository) DeleteShareByRecipient(ctx context.Context, personID uuid.U
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	if err := enqueueShareRelationshipChanges(ctx, tx, personID, recipientID); err != nil {
+	if err := enqueueShareSyncChanges(ctx, tx, personID, recipientID, false); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -210,7 +210,7 @@ func (r *Repository) DeleteShareByRecipient(ctx context.Context, personID uuid.U
 	return nil
 }
 
-func enqueueShareRelationshipChanges(ctx context.Context, tx pgx.Tx, personID, recipientID uuid.UUID) error {
+func enqueueShareSyncChanges(ctx context.Context, tx pgx.Tx, personID, recipientID uuid.UUID, includeSharedPerson bool) error {
 	rows, err := tx.Query(ctx, `
 		SELECT r.person_id, r.related_person_id
 		FROM person_relationships r
@@ -222,6 +222,9 @@ func enqueueShareRelationshipChanges(ctx context.Context, tx pgx.Tx, personID, r
 		return fmt.Errorf("listing relationships affected by share: %w", err)
 	}
 	ids := make(map[uuid.UUID]struct{})
+	if includeSharedPerson {
+		ids[personID] = struct{}{}
+	}
 	for rows.Next() {
 		var sourceID, targetID uuid.UUID
 		if err := rows.Scan(&sourceID, &targetID); err != nil {
