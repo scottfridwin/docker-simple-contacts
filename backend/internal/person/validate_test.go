@@ -10,13 +10,13 @@ import (
 	"github.com/scottfridlund/contacts/backend/internal/contactsync"
 )
 
-func TestValidateCreateRequiresNames(t *testing.T) {
+func TestValidateCreateRequiresFirstName(t *testing.T) {
 	errs := ValidateCreate(CreateInput{})
 	if !errs.HasErrors() {
 		t.Fatal("expected validation errors for empty input")
 	}
-	if !strings.Contains(errs.Error(), "first_name") || !strings.Contains(errs.Error(), "last_name") {
-		t.Errorf("expected first_name and last_name errors, got: %s", errs.Error())
+	if !strings.Contains(errs.Error(), "first_name") {
+		t.Errorf("expected first_name error, got: %s", errs.Error())
 	}
 }
 
@@ -27,16 +27,13 @@ func TestValidateCreateValid(t *testing.T) {
 	}
 }
 
-// TestValidateUpdateNilNameTreatedAsEmpty guards derefString's nil branch:
-// setting FirstNameSet/LastNameSet without an actual value must be treated
-// as clearing the name to empty, which is invalid for a required field.
-func TestValidateUpdateNilNameTreatedAsEmpty(t *testing.T) {
+func TestValidateUpdateNilFirstNameTreatedAsEmpty(t *testing.T) {
 	errs := ValidateUpdate(UpdateInput{FirstNameSet: true, LastNameSet: true})
 	if !errs.HasErrors() {
-		t.Fatal("expected errors when first_name/last_name are set to nil")
+		t.Fatal("expected error when first_name is set to nil")
 	}
-	if !strings.Contains(errs.Error(), "first_name") || !strings.Contains(errs.Error(), "last_name") {
-		t.Errorf("expected first_name and last_name errors, got: %s", errs.Error())
+	if !strings.Contains(errs.Error(), "first_name") {
+		t.Errorf("expected first_name error, got: %s", errs.Error())
 	}
 }
 
@@ -342,11 +339,15 @@ func TestValidateNotes(t *testing.T) {
 }
 
 func TestDeriveDisplayName(t *testing.T) {
-	got := DeriveDisplayName("Scott", []string{"A", "B"}, "Fridlund")
+	got := DeriveDisplayName("Scott", []string{"A", "B"}, "Fridlund", nil)
 	if got != "Scott A B Fridlund" {
 		t.Errorf("DeriveDisplayName = %q", got)
 	}
-	if got := DeriveDisplayName("Scott", nil, "Fridlund"); got != "Scott Fridlund" {
+	if got := DeriveDisplayName("Scott", nil, "Fridlund", nil); got != "Scott Fridlund" {
+		t.Errorf("DeriveDisplayName = %q", got)
+	}
+	suffix := "Neighbor"
+	if got := DeriveDisplayName("Bob", nil, "", &suffix); got != "Bob (Neighbor)" {
 		t.Errorf("DeriveDisplayName = %q", got)
 	}
 }

@@ -1420,7 +1420,7 @@ func TestPersonSnapshotAndUpdateHelpers(t *testing.T) {
 		LastName:     "Lovelace",
 		CustomFields: map[string]any{"a": "b", "n": float64(42)},
 	}
-	if got := DeriveDisplayName(p.FirstName, p.MiddleNames, p.LastName); got != "Ada Byron King Lovelace" {
+	if got := DeriveDisplayName(p.FirstName, p.MiddleNames, p.LastName, p.Suffix); got != "Ada Byron King Lovelace" {
 		t.Fatalf("DeriveDisplayName = %q", got)
 	}
 	snapshot := p.Snapshot(nil)

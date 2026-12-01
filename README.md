@@ -185,9 +185,9 @@ authenticated Authentik subject.
 
 A `Person` has:
 
-- `id` (server-generated UUID), `first_name`, `last_name` (required)
+- `id` (server-generated UUID), `first_name` (required), `last_name` (optional)
 - `middle_names` (optional ordered array of strings)
-- `suffix` (optional name suffix, synchronized with Google's `honorificSuffix`)
+- `suffix` (optional name suffix/context, synchronized with Google's `honorificSuffix`)
 - `display_name` (optional; derived from the name parts when blank)
 - `nickname`, `pronouns` (optional strings)
 - `birthdate` (optional ISO-8601 date string, `YYYY-MM-DD`)

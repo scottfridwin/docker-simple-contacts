@@ -521,7 +521,7 @@ components:
         department: { type: string, maxLength: 255 }
     Person:
       type: object
-      required: [id, first_name, last_name, display_name, created_at, updated_at]
+      required: [id, first_name, display_name, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         first_name: { type: string }
@@ -569,7 +569,7 @@ components:
           nullable: true
     CreatePersonInput:
       type: object
-      required: [first_name, last_name]
+      required: [first_name]
       properties:
         first_name: { type: string, maxLength: 255 }
         middle_names:

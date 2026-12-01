@@ -107,7 +107,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Person, Validati
 		MiddleNames:  middleNames,
 		LastName:     in.LastName,
 		Suffix:       in.Suffix,
-		DisplayName:  DeriveDisplayName(in.FirstName, middleNames, in.LastName),
+		DisplayName:  DeriveDisplayName(in.FirstName, middleNames, in.LastName, in.Suffix),
 		Nickname:     in.Nickname,
 		Pronouns:     in.Pronouns,
 		Birthdate:    in.Birthdate,
@@ -512,7 +512,7 @@ func applyUpdate(current *Person, in UpdateInput) {
 		current.IsFavorite = *in.IsFavorite
 	}
 	// Always re-derive display name from current name parts.
-	current.DisplayName = DeriveDisplayName(current.FirstName, current.MiddleNames, current.LastName)
+	current.DisplayName = DeriveDisplayName(current.FirstName, current.MiddleNames, current.LastName, current.Suffix)
 }
 
 func (s *Service) notify(ctx context.Context, kind contactsync.ChangeKind, p *Person) {

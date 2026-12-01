@@ -58,7 +58,6 @@ func (v ValidationErrors) HasErrors() bool { return len(v) > 0 }
 func ValidateCreate(in CreateInput) ValidationErrors {
 	var errs ValidationErrors
 	errs = append(errs, validateRequiredName("first_name", in.FirstName)...)
-	errs = append(errs, validateRequiredName("last_name", in.LastName)...)
 	errs = append(errs, validateMiddleNames(in.MiddleNames)...)
 	if in.Nickname != nil {
 		errs = append(errs, validateOptionalShortField("nickname", *in.Nickname)...)
@@ -93,7 +92,7 @@ func ValidateUpdate(in UpdateInput) ValidationErrors {
 		errs = append(errs, validateRequiredName("first_name", derefString(in.FirstName))...)
 	}
 	if in.LastNameSet {
-		errs = append(errs, validateRequiredName("last_name", derefString(in.LastName))...)
+		errs = append(errs, validateOptionalShortField("last_name", derefString(in.LastName))...)
 	}
 	if in.MiddleNamesSet && in.MiddleNames != nil {
 		errs = append(errs, validateMiddleNames(*in.MiddleNames)...)
