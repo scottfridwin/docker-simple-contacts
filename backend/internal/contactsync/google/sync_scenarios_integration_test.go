@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1188,6 +1189,88 @@ type failingLeaveShareService struct {
 
 func (s *failingLeaveShareService) LeaveShare(context.Context, uuid.UUID) error {
 	return s.err
+}
+
+func TestScenario_SharedFavoritesStayWithEachUser(t *testing.T) {
+	owner := newScenario(t)
+	recipient := newScenario(t)
+	contact := owner.createLocal("Shared", "Contact")
+	favorite := true
+	if _, errs, err := owner.people.Update(owner.ctx, contact.ID, person.UpdateInput{IsFavorite: &favorite, IsFavoriteSet: true}); err != nil || errs.HasErrors() {
+		t.Fatalf("favorite owner contact: %v %v", errs, err)
+	}
+	recipientID, _ := authn.UserID(recipient.ctx)
+	var email string
+	if err := owner.pool.QueryRow(owner.ctx, "SELECT email FROM users WHERE id = $1", recipientID).Scan(&email); err != nil {
+		t.Fatal(err)
+	}
+	if _, errs, err := owner.people.CreateShare(owner.ctx, contact.ID, email); err != nil || errs.HasErrors() {
+		t.Fatalf("share: %v %v", errs, err)
+	}
+	if err := owner.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("owner sync: %v", err)
+	}
+	if err := recipient.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("recipient sync: %v", err)
+	}
+	ownerLink, err := owner.links.Get(owner.ctx, owner.account.ID, contact.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipientLink, err := recipient.links.Get(recipient.ctx, recipient.account.ID, contact.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if groups := owner.server.groupsFor(ownerLink.RemoteID); !slices.Contains(groups, "starred") {
+		t.Fatalf("owner Google groups = %v, want starred", groups)
+	}
+	if groups := recipient.server.groupsFor(recipientLink.RemoteID); slices.Contains(groups, "starred") {
+		t.Fatalf("recipient Google groups = %v, want unstarred", groups)
+	}
+	recipient.server.setStarred(recipientLink.RemoteID, true)
+	recipient.server.mutate(recipientLink.RemoteID, time.Now().Add(time.Hour), func(*googlePerson) {})
+	if err := recipient.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("recipient pull: %v", err)
+	}
+	recipientPerson, err := recipient.people.Get(recipient.ctx, contact.ID)
+	if err != nil || !recipientPerson.IsFavorite {
+		t.Fatalf("recipient favorite = %+v, err=%v", recipientPerson, err)
+	}
+	recipient.server.setStarred(recipientLink.RemoteID, false)
+	recipient.server.mutate(recipientLink.RemoteID, time.Now().Add(2*time.Hour), func(*googlePerson) {})
+	if err := recipient.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("recipient unstar pull: %v", err)
+	}
+	recipientPerson, err = recipient.people.Get(recipient.ctx, contact.ID)
+	if err != nil || recipientPerson.IsFavorite {
+		t.Fatalf("recipient unstarred contact = %+v, err=%v", recipientPerson, err)
+	}
+	ownerPerson, err := owner.people.Get(owner.ctx, contact.ID)
+	if err != nil || !ownerPerson.IsFavorite {
+		t.Fatalf("owner favorite changed by recipient Google: %+v, err=%v", ownerPerson, err)
+	}
+	recipient.server.setStarred(recipientLink.RemoteID, true)
+	recipient.server.mutate(recipientLink.RemoteID, time.Now().Add(3*time.Hour), func(*googlePerson) {})
+	if err := recipient.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("recipient restar pull: %v", err)
+	}
+	favorite = false
+	if _, errs, err := owner.people.Update(owner.ctx, contact.ID, person.UpdateInput{IsFavorite: &favorite, IsFavoriteSet: true}); err != nil || errs.HasErrors() {
+		t.Fatalf("unfavorite owner contact: %v %v", errs, err)
+	}
+	job := contactsync.Job{PersonID: contact.ID, Kind: contactsync.ChangeKindUpdated}
+	if err := owner.sync(job); err != nil {
+		t.Fatalf("owner export: %v", err)
+	}
+	if err := recipient.sync(job); err != nil {
+		t.Fatalf("recipient export: %v", err)
+	}
+	if groups := owner.server.groupsFor(ownerLink.RemoteID); slices.Contains(groups, "starred") {
+		t.Fatalf("owner Google groups = %v, want unstarred", groups)
+	}
+	if groups := recipient.server.groupsFor(recipientLink.RemoteID); !slices.Contains(groups, "starred") {
+		t.Fatalf("recipient Google groups = %v, want starred", groups)
+	}
 }
 
 func TestScenario_DeleteSharedContactInGoogleLeavesShare(t *testing.T) {

@@ -504,7 +504,10 @@ relationships need to be supported, we can add more as the app evolves").
   etc.) are silently skipped on import, consistent with no custom-type
   support.
 
-Favorites: added `Person.is_favorite` (boolean). Per explicit user decision,
+Favorites: `Person.is_favorite` is viewer-specific, including for shared
+contacts. Owners retain existing favorites; share recipients start
+unfavorited on upgrade, and their preferences are stored on their share.
+Each user's value syncs with their own Google accounts. Per explicit user decision,
 favorited contacts are shown in a **separate, persistent Favorites section**
 in the UI (always visible regardless of the main list's current page, sort,
 or search) rather than being pinned to the top of the main list via sort
@@ -526,7 +529,7 @@ Scoped down via clarifying questions before implementation:
 - **Granularity**: individual contacts only, chosen one at a time by the
   owner - no "share my whole address book" toggle.
 - **Access level**: view **and edit** the shared Person record itself
-  (name, contact info, notes, custom fields, favorite flag) - edits are
+  (name, contact info, notes, custom fields) - edits are
   visible to the owner too, since it's the same underlying row, not a copy.
   Deliberately **not** extended to: deleting/restoring/hard-deleting the
   Person, managing its relationships, or managing its own shares (only the
@@ -562,12 +565,8 @@ Scoped down via clarifying questions before implementation:
   panel on the edit form (alongside Relationships), which - along with the
   Relationships panel - is hidden entirely when viewing a contact you don't
   own, since those operations 404 for a non-owner by design.
-- **Not implemented** (explicitly out of scope for this pass, candidates for
-  a later follow-up): per-recipient favorite state (favoriting a shared
-  contact currently flips the single shared `is_favorite` column, visible to
-  the owner too - there's no separate "my favorite of your contact" concept
-  yet), and any notification to the recipient when a contact is first shared
-  with them (they simply see it appear on next list load).
+- **Not implemented**: notifications when a contact is first shared (the
+  recipient sees it appear on the next list load).
 
 ## Post-implementation decision log (2026-09-10)
 

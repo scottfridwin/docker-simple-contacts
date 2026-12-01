@@ -101,7 +101,11 @@ docs/design/            authoritative design documents
   more than `PURGE_AFTER_DAYS` (default 30) ago.
 - **List**: page size 25 (max 100); default sort `last_name, first_name asc`;
   filters `first_name`, `last_name`, `favorite`.
-- **Favorites**: `Person.is_favorite` (boolean). The UI shows favorited
+- **Favorites**: `Person.is_favorite` (boolean) is scoped to the viewer:
+  the owner uses `persons.is_favorite`, and each share recipient uses
+  `person_shares.is_favorite`. Existing owner favorites are preserved on
+  upgrade; recipients start unfavorited. Google starred sync uses the
+  connected account owner's own favorite status. The UI shows favorited
   contacts in an always-visible Favorites section, independent of the main
   list's page/sort/search — implemented client-side by fetching favorites
   separately (`GET /persons?favorite=true`), not by reordering the main

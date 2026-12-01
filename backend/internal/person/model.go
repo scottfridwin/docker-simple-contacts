@@ -33,6 +33,7 @@ type Person struct {
 	UpdatedAt         time.Time                  `json:"updated_at"`
 	DeletedAt         *time.Time                 `json:"deleted_at,omitempty"`
 	ExpectedUpdatedAt *time.Time                 `json:"-"`
+	FavoriteSet       bool                       `json:"-"`
 	PhotoData         []byte                     `json:"-"`
 	PhotoMIMEType     string                     `json:"-"`
 	PhotoSHA256       string                     `json:"-"`

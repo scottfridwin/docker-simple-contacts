@@ -206,7 +206,7 @@ A `Person` has:
   a CATEGORIES/tag-style feature, not a shared/renameable entity) - syncs
   bidirectionally with Google Contacts as contact group ("Label")
   membership (see the Google sync section below)
-- `is_favorite` (boolean, default false) - starred contacts are shown in an
+- `is_favorite` (boolean, default false, independent for each account) - starred contacts are shown in an
   always-visible Favorites section in the UI, separate from the main list's
   page/sort/search
 - `is_owner` (read-only boolean) - `false` when the Person is shared with you
@@ -219,6 +219,12 @@ For a business, enter its name in Company and leave the personal names blank.
 Google sync uses its organization name; existing unlinked business contacts
 are not automatically matched by name, so independently created copies can
 remain separate.
+
+Favorites are private to each account, including on shared contacts. Existing
+favorites remain with their owners on upgrade; share recipients start with
+those contacts unfavorited. Each account's favorites sync with the starred
+group in its own connected Google accounts; an existing Google star may
+therefore be imported after the upgrade.
 
 **Custom fields policy:** any non-empty, printable key (case-sensitive, no
 format requirement) up to 64 chars; scalar values of type string, number, or
