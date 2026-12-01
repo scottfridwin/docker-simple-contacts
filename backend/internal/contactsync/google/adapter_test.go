@@ -331,6 +331,38 @@ func TestFieldAwareUpdateIncludesNicknameAndBirthdate(t *testing.T) {
 	}
 }
 
+func TestSuffixRoundTripsThroughGoogleAndClearsOnRemoteUpdate(t *testing.T) {
+	suffix := "Jr."
+	record := contactsync.Record{
+		Fields: map[string]contactsync.FieldState{
+			"first_name": {IsSet: true, Value: "Ada"},
+			"last_name":  {IsSet: true, Value: "Lovelace"},
+			"suffix":     {IsSet: true, Value: suffix},
+		},
+	}
+
+	out := toGooglePerson(record, "etag")
+	if len(out.Names) != 1 || out.Names[0].HonorificSuffix != suffix {
+		t.Fatalf("exported HonorificSuffix = %q, want %q", out.Names[0].HonorificSuffix, suffix)
+	}
+
+	imported := toProviderRecord(googlePerson{
+		ResourceName: "people/c1",
+		Names:        []googleName{{GivenName: "Ada", FamilyName: "Lovelace", HonorificSuffix: suffix}},
+	}, nil)
+	create, _ := remoteToLocal(imported)
+	if create.Suffix == nil || *create.Suffix != suffix {
+		t.Fatalf("remoteToLocal Suffix = %v, want %q", create.Suffix, suffix)
+	}
+
+	update := fieldAwareUpdate(map[string]contactsync.FieldState{
+		"suffix": {IsSet: true, Value: ""},
+	}, person.CreateInput{})
+	if !update.SuffixSet || update.Suffix != nil {
+		t.Fatalf("fieldAwareUpdate Suffix = %v (set=%v), want nil and set", update.Suffix, update.SuffixSet)
+	}
+}
+
 // TestPronounsRoundTripsViaReservedCustomField guards the pronouns sync
 // feature: since the People API has no native pronouns concept, pronouns
 // round-trip through a reserved userDefined entry (contacts_pronouns)

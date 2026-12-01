@@ -529,6 +529,7 @@ components:
           type: array
           items: { type: string }
         last_name: { type: string }
+        suffix: { type: string, maxLength: 255, nullable: true }
         display_name: { type: string }
         nickname: { type: string, nullable: true }
         pronouns: { type: string, nullable: true }
@@ -575,6 +576,7 @@ components:
           type: array
           items: { type: string }
         last_name: { type: string, maxLength: 255 }
+        suffix: { type: string, maxLength: 255 }
         nickname: { type: string, maxLength: 255 }
         pronouns: { type: string, maxLength: 255 }
         birthdate: { type: string, format: date }
@@ -605,6 +607,7 @@ components:
           type: array
           items: { type: string }
         last_name: { type: string, maxLength: 255 }
+        suffix: { type: string, maxLength: 255, nullable: true }
         nickname: { type: string, maxLength: 255 }
         pronouns: { type: string, maxLength: 255 }
         birthdate: { type: string, format: date }

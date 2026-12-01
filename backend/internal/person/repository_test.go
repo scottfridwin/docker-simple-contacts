@@ -136,7 +136,7 @@ func (p *relationshipPoolStub) Begin(context.Context) (pgx.Tx, error) {
 
 func relationshipPersonRow(id, owner uuid.UUID) scanStub {
 	now := time.Now()
-	return scanStub{values: []any{id, "First", []string{}, "Last", "First Last",
+	return scanStub{values: []any{id, "First", []string{}, "Last", (*string)(nil), "First Last",
 		(*string)(nil), (*string)(nil), (*string)(nil),
 		[]contactsync.LabeledValue{}, []contactsync.LabeledValue{}, []contactsync.Address{},
 		(*contactsync.Organization)(nil), (*string)(nil), map[string]any{}, false, []string{},
@@ -212,7 +212,7 @@ func TestRenameRelationshipChangesAreAtomic(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			personRow := relationshipPersonRow(id, owner)
 			tx := &relationshipTxStub{
-				rows: []pgx.Row{scanStub{values: []any{tc.previous}}, scanStub{values: personRow.values[:19]}},
+				rows: []pgx.Row{scanStub{values: []any{tc.previous}}, scanStub{values: personRow.values[:20]}},
 				queryResults: []pgx.Rows{
 					&relationshipRowsStub{records: []scanStub{{values: []any{related}}}},
 					&relationshipRowsStub{records: []scanStub{relationshipPersonRow(related, owner)}},
@@ -336,7 +336,7 @@ func TestConditionalPhotoReplacementParametersAndErrors(t *testing.T) {
 func TestScanPersonNormalizesNilCollections(t *testing.T) {
 	now := time.Now()
 	p, err := scanPerson(scanStub{values: []any{
-		uuid.New(), "First", []string(nil), "Last", "First Last",
+		uuid.New(), "First", []string(nil), "Last", (*string)(nil), "First Last",
 		(*string)(nil), (*string)(nil), (*string)(nil),
 		[]contactsync.LabeledValue(nil), []contactsync.LabeledValue(nil), []contactsync.Address(nil),
 		(*contactsync.Organization)(nil), (*string)(nil), map[string]any(nil), false, []string(nil),
@@ -363,7 +363,7 @@ func TestScanPersonPreservesValues(t *testing.T) {
 	nickname := "N"
 	deleted := now.Add(time.Hour)
 	p, err := scanPerson(scanStub{values: []any{
-		uuid.New(), "First", []string{"M"}, "Last", "First M Last",
+		uuid.New(), "First", []string{"M"}, "Last", (*string)(nil), "First M Last",
 		&nickname, (*string)(nil), &nickname,
 		[]contactsync.LabeledValue{{Value: "a@example.com"}}, []contactsync.LabeledValue{{Value: "555"}}, []contactsync.Address{{City: "Springfield"}},
 		&contactsync.Organization{Name: "Acme"}, &nickname, map[string]any{"x": "y"}, true, []string{"Family"},
@@ -382,7 +382,7 @@ func TestScanPersonAccessible(t *testing.T) {
 	ownerID := uuid.New()
 	ownerName := "Bob"
 	p, err := scanPersonAccessible(scanStub{values: []any{
-		uuid.New(), "First", []string(nil), "Last", "First Last",
+		uuid.New(), "First", []string(nil), "Last", (*string)(nil), "First Last",
 		(*string)(nil), (*string)(nil), (*string)(nil),
 		[]contactsync.LabeledValue(nil), []contactsync.LabeledValue(nil), []contactsync.Address(nil),
 		(*contactsync.Organization)(nil), (*string)(nil), map[string]any(nil), false, []string(nil),

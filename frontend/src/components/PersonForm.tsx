@@ -13,6 +13,7 @@ export interface PersonFormValues {
   first_name: string;
   middle_names: string[];
   last_name: string;
+  suffix: string;
   nickname: string;
   pronouns: string;
   birthdate: string;
@@ -267,6 +268,7 @@ export function PersonForm({
 }: PersonFormProps) {
   const [firstName, setFirstName] = useState(initial?.first_name ?? '');
   const [lastName, setLastName] = useState(initial?.last_name ?? '');
+  const [suffix, setSuffix] = useState(initial?.suffix ?? '');
   const [middleNames, setMiddleNames] = useState<string[]>(initial?.middle_names ?? []);
   const [nickname, setNickname] = useState(initial?.nickname ?? '');
   const [pronouns, setPronouns] = useState(initial?.pronouns ?? '');
@@ -314,6 +316,7 @@ export function PersonForm({
     onSubmit({
       first_name: firstName.trim(),
       last_name: lastName.trim(),
+      suffix: suffix.trim(),
       nickname: nickname.trim(),
       pronouns: pronouns.trim(),
       birthdate: birthdate.trim(),
@@ -401,6 +404,12 @@ export function PersonForm({
       <div className="field">
         <label htmlFor="nickname">Nickname</label>
         <input id="nickname" value={nickname} onChange={(e) => setNickname(e.target.value)} />
+      </div>
+
+      <div className="field">
+        <label htmlFor="suffix">Suffix</label>
+        <input id="suffix" value={suffix} onChange={(e) => setSuffix(e.target.value)} />
+        {combinedErrors.suffix && <span className="error">{combinedErrors.suffix}</span>}
       </div>
 
       <div className="field">
