@@ -50,11 +50,19 @@ func TestOpenPassesThroughLegacyPlaintext(t *testing.T) {
 }
 
 func TestOpenRejectsWrongKeyTamperingAndMissingKey(t *testing.T) {
-	sealed, _ := mustBox(t, testKey(1)).Seal("secret")
+	sealed, err := mustBox(t, testKey(1)).Seal("secret")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := mustBox(t, testKey(2)).Open(sealed); err == nil {
 		t.Fatal("expected wrong key to fail")
 	}
-	tampered := sealed[:len(sealed)-2] + "AA"
+	raw, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(sealed, Prefix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)-1] ^= 1
+	tampered := Prefix + base64.RawStdEncoding.EncodeToString(raw)
 	if _, err := mustBox(t, testKey(1)).Open(tampered); err == nil {
 		t.Fatal("expected tampered value to fail")
 	}
