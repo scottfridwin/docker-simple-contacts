@@ -391,11 +391,7 @@ export function PersonForm({
 
       <div className="field">
         <label htmlFor="last_name">Last name</label>
-        <input
-          id="last_name"
-          value={lastName}
-          onChange={(e) => setLastName(e.target.value)}
-        />
+        <input id="last_name" value={lastName} onChange={(e) => setLastName(e.target.value)} />
         {combinedErrors.last_name && <span className="error">{combinedErrors.last_name}</span>}
       </div>
 
