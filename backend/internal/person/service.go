@@ -76,6 +76,8 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Person, Validati
 	if errs := ValidateCreate(in); errs.HasErrors() {
 		return nil, errs, nil
 	}
+	in.DisplayNameOverride = normalizePresentationField(in.DisplayNameOverride)
+	in.Annotation = normalizePresentationField(in.Annotation)
 
 	middleNames := in.MiddleNames
 	if middleNames == nil {
@@ -103,28 +105,37 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Person, Validati
 	}
 
 	p := &Person{
-		FirstName:    in.FirstName,
-		MiddleNames:  middleNames,
-		LastName:     in.LastName,
-		Suffix:       in.Suffix,
-		DisplayName:  DeriveDisplayName(in.FirstName, middleNames, in.LastName, in.Suffix, in.Organization),
-		Nickname:     in.Nickname,
-		Pronouns:     in.Pronouns,
-		Birthdate:    in.Birthdate,
-		Emails:       emails,
-		PhoneNumbers: phoneNumbers,
-		Addresses:    addresses,
-		Organization: in.Organization,
-		Notes:        in.Notes,
-		CustomFields: customFields,
-		Labels:       labels,
-		IsFavorite:   in.IsFavorite,
+		FirstName:           in.FirstName,
+		MiddleNames:         middleNames,
+		LastName:            in.LastName,
+		Suffix:              in.Suffix,
+		DisplayNameOverride: in.DisplayNameOverride,
+		Annotation:          in.Annotation,
+		DisplayName:         PresentationName(in.FirstName, middleNames, in.LastName, in.Suffix, in.Organization, in.DisplayNameOverride, in.Annotation),
+		Nickname:            in.Nickname,
+		Pronouns:            in.Pronouns,
+		Birthdate:           in.Birthdate,
+		Emails:              emails,
+		PhoneNumbers:        phoneNumbers,
+		Addresses:           addresses,
+		Organization:        in.Organization,
+		Notes:               in.Notes,
+		CustomFields:        customFields,
+		Labels:              labels,
+		IsFavorite:          in.IsFavorite,
 	}
 	created, err := s.repo.Create(ctx, p)
 	if err == nil {
 		s.notify(ctx, contactsync.ChangeKindCreated, created)
 	}
 	return created, nil, err
+}
+
+func normalizePresentationField(value *string) *string {
+	if value != nil && strings.TrimSpace(*value) == "" {
+		return nil
+	}
+	return value
 }
 
 // Get returns a single Person by ID, whether owned or shared with the
@@ -149,10 +160,17 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*Pe
 	if errs := ValidateUpdate(in); errs.HasErrors() {
 		return nil, errs, nil
 	}
+	in.DisplayNameOverride = normalizePresentationField(in.DisplayNameOverride)
+	in.Annotation = normalizePresentationField(in.Annotation)
 
 	current, err := s.repo.GetAccessible(ctx, id)
 	if err != nil {
 		return nil, nil, err
+	}
+	if in.CustomFieldsSet {
+		if errs := validateNewReservedCustomFields(in.CustomFields, current.CustomFields); errs.HasErrors() {
+			return nil, errs, nil
+		}
 	}
 	if in.ExpectedUpdatedAtSet {
 		if in.ExpectedUpdatedAt == nil {
@@ -455,6 +473,12 @@ func applyUpdate(current *Person, in UpdateInput) {
 	if in.SuffixSet {
 		current.Suffix = in.Suffix
 	}
+	if in.DisplayNameOverrideSet {
+		current.DisplayNameOverride = in.DisplayNameOverride
+	}
+	if in.AnnotationSet {
+		current.Annotation = in.Annotation
+	}
 	if in.MiddleNamesSet {
 		if in.MiddleNames != nil {
 			current.MiddleNames = *in.MiddleNames
@@ -516,7 +540,7 @@ func applyUpdate(current *Person, in UpdateInput) {
 		current.IsFavorite = *in.IsFavorite
 	}
 	// Always re-derive display name from current name parts.
-	current.DisplayName = DeriveDisplayName(current.FirstName, current.MiddleNames, current.LastName, current.Suffix, current.Organization)
+	current.DisplayName = PresentationName(current.FirstName, current.MiddleNames, current.LastName, current.Suffix, current.Organization, current.DisplayNameOverride, current.Annotation)
 }
 
 func (s *Service) notify(ctx context.Context, kind contactsync.ChangeKind, p *Person) {

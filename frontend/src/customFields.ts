@@ -1,4 +1,5 @@
 import type { CustomFieldType, CustomFieldValue } from './types';
+import { isReservedSyncField } from './reservedFields';
 
 export const MAX_CUSTOM_FIELDS = 64;
 export const MAX_KEY_LENGTH = 64;
@@ -16,6 +17,7 @@ export interface DraftCustomField {
 /** Validates a single custom field key: any non-empty, printable text up to MAX_KEY_LENGTH characters. */
 export function validateKey(key: string): string | null {
   if (!key.trim()) return 'Key is required';
+  if (isReservedSyncField(key)) return 'Key is reserved for sync metadata';
   if (key.length > MAX_KEY_LENGTH) return `Key must be at most ${MAX_KEY_LENGTH} characters`;
   if (CONTROL_CHARS.test(key)) return 'Key must not contain control characters';
   return null;

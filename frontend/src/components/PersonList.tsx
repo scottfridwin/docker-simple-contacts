@@ -1,4 +1,5 @@
 import type { Person } from '../types';
+import { isReservedSyncField } from '../reservedFields';
 
 interface PersonListProps {
   persons: Person[];
@@ -9,12 +10,6 @@ interface PersonListProps {
   onPermanentDelete?: (person: Person) => void;
   onToggleFavorite?: (person: Person) => void;
 }
-
-const RESERVED_SYNC_FIELDS = new Set([
-  'google_resource_name',
-  '_google_updated_at',
-  'contacts_local_id',
-]);
 
 export function PersonList({
   persons,
@@ -62,11 +57,11 @@ export function PersonList({
               </span>
             )}
             {Object.entries(person.custom_fields ?? {}).some(
-              ([key]) => !RESERVED_SYNC_FIELDS.has(key),
+              ([key]) => !isReservedSyncField(key),
             ) && (
               <span className="person-meta">
                 {Object.entries(person.custom_fields)
-                  .filter(([key]) => !RESERVED_SYNC_FIELDS.has(key))
+                  .filter(([key]) => !isReservedSyncField(key))
                   .map(([k, v]) => `${k}: ${String(v)}`)
                   .join(' · ')}
               </span>

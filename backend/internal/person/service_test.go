@@ -41,6 +41,122 @@ type memNotifier struct {
 	events []contactsync.PersonChange
 }
 
+func TestNamePresentationCreateUpdateAndClear(t *testing.T) {
+	ctx := context.Background()
+	notifier := &memNotifier{}
+	svc := NewService(newMemStore(), notifier)
+	override, annotation, suffix := "Johnny Doe", "Neighbor", "Jr."
+	p, validation, err := svc.Create(ctx, CreateInput{FirstName: "John", LastName: "Doe", Suffix: &suffix, DisplayNameOverride: &override, Annotation: &annotation})
+	if err != nil || validation.HasErrors() || p.DisplayName != "Johnny Doe Jr. (Neighbor)" {
+		t.Fatalf("create = %+v, %v, %v", p, validation, err)
+	}
+	snapshot := notifier.events[0].Snapshot
+	if snapshot.DisplayNameOverride == nil || *snapshot.DisplayNameOverride != override || snapshot.Annotation == nil || *snapshot.Annotation != annotation {
+		t.Fatalf("snapshot = %+v", snapshot)
+	}
+	first := "Jonathan"
+	p, validation, err = svc.Update(ctx, p.ID, UpdateInput{FirstName: &first, FirstNameSet: true})
+	if err != nil || validation.HasErrors() || p.DisplayName != "Johnny Doe Jr. (Neighbor)" {
+		t.Fatalf("preserve = %+v, %v, %v", p, validation, err)
+	}
+	p, validation, err = svc.Update(ctx, p.ID, UpdateInput{DisplayNameOverrideSet: true})
+	if err != nil || validation.HasErrors() || p.DisplayName != "Jonathan Doe (Neighbor)" || p.DisplayNameOverride != nil {
+		t.Fatalf("clear override = %+v, %v, %v", p, validation, err)
+	}
+	p, validation, err = svc.Update(ctx, p.ID, UpdateInput{AnnotationSet: true, LastName: new(string), LastNameSet: true})
+	if err != nil || validation.HasErrors() || p.DisplayName != "Jonathan (Jr.)" || p.Annotation != nil {
+		t.Fatalf("clear annotation = %+v, %v, %v", p, validation, err)
+	}
+}
+
+func TestNamePresentationValidation(t *testing.T) {
+	valid := strings.Repeat("é", 127) + "a"
+	invalid := valid + "a"
+	for _, field := range []string{"display_name_override", "annotation"} {
+		in := CreateInput{FirstName: "John"}
+		update := UpdateInput{}
+		if field == "display_name_override" {
+			in.DisplayNameOverride = &valid
+			update.DisplayNameOverride, update.DisplayNameOverrideSet = &invalid, true
+		} else {
+			in.Annotation = &valid
+			update.Annotation, update.AnnotationSet = &invalid, true
+		}
+		if errs := ValidateCreate(in); errs.HasErrors() {
+			t.Fatalf("%s valid: %v", field, errs)
+		}
+		errs := ValidateUpdate(update)
+		if len(errs) != 1 || errs[0].Field != field {
+			t.Fatalf("%s invalid: %v", field, errs)
+		}
+	}
+}
+
+func TestNamePresentationNormalizesBlankInputs(t *testing.T) {
+	ctx := context.Background()
+	notifier := &memNotifier{}
+	svc := NewService(newMemStore(), notifier)
+	blank, override, annotation := " \t\u2003", "  Johnny  ", "  Neighbor  "
+	p, errs, err := svc.Create(ctx, CreateInput{FirstName: "John", DisplayNameOverride: &blank, Annotation: &blank})
+	if err != nil || errs.HasErrors() || p.DisplayNameOverride != nil || p.Annotation != nil || p.DisplayName != "John" {
+		t.Fatalf("blank create: %+v %v %v", p, errs, err)
+	}
+	p, errs, err = svc.Update(ctx, p.ID, UpdateInput{DisplayNameOverride: &override, DisplayNameOverrideSet: true, Annotation: &annotation, AnnotationSet: true})
+	if err != nil || errs.HasErrors() || p.DisplayNameOverride == nil || *p.DisplayNameOverride != override || p.Annotation == nil || *p.Annotation != annotation {
+		t.Fatalf("nonblank patch: %+v %v %v", p, errs, err)
+	}
+	p, errs, err = svc.Update(ctx, p.ID, UpdateInput{DisplayNameOverride: &blank, DisplayNameOverrideSet: true, Annotation: &blank, AnnotationSet: true})
+	if err != nil || errs.HasErrors() || p.DisplayNameOverride != nil || p.Annotation != nil || p.DisplayName != "John" {
+		t.Fatalf("blank patch: %+v %v %v", p, errs, err)
+	}
+	snapshot := notifier.events[len(notifier.events)-1].Snapshot
+	if snapshot.DisplayNameOverride != nil || snapshot.Annotation != nil {
+		t.Fatalf("blank snapshot: %+v", snapshot)
+	}
+	p, errs, err = svc.Create(ctx, CreateInput{FirstName: "John", DisplayNameOverride: &override, Annotation: &annotation})
+	if err != nil || errs.HasErrors() || p.DisplayNameOverride == nil || *p.DisplayNameOverride != override || p.Annotation == nil || *p.Annotation != annotation {
+		t.Fatalf("nonblank create: %+v %v %v", p, errs, err)
+	}
+}
+
+func TestReservedPresentationPrefixPreservesExistingFields(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	svc := NewService(store)
+	key := ReservedNamePresentationPrefix + "_1"
+	_, errs, err := svc.Create(ctx, CreateInput{FirstName: "John", CustomFields: map[string]any{key: "new"}})
+	if err != nil || len(errs) != 1 {
+		t.Fatalf("create reserved key: %v %v", errs, err)
+	}
+	_, errs, err = svc.Create(ctx, CreateInput{FirstName: "John", CustomFields: map[string]any{" " + key: "new"}})
+	if err != nil || len(errs) != 1 {
+		t.Fatalf("create whitespace-prefixed reserved key: %v %v", errs, err)
+	}
+	p, _ := store.Create(ctx, &Person{FirstName: "John", DisplayName: "John", CustomFields: map[string]any{key: "legacy"}})
+	p, errs, err = svc.Update(ctx, p.ID, UpdateInput{CustomFieldsSet: true, CustomFields: map[string]any{key: "legacy", "ordinary": "value"}})
+	if err != nil || errs.HasErrors() || p.CustomFields[key] != "legacy" {
+		t.Fatalf("preserve legacy key: %+v %v %v", p, errs, err)
+	}
+	_, errs, err = svc.Update(ctx, p.ID, UpdateInput{CustomFieldsSet: true, CustomFields: map[string]any{key: "legacy", key + "_new": "new"}})
+	if err != nil || len(errs) != 1 {
+		t.Fatalf("new reserved key: %v %v", errs, err)
+	}
+}
+
+func TestPresentationNameFallbacks(t *testing.T) {
+	suffix, annotation, override := "Neighbor", "Friend", "Bob"
+	if got := PresentationName("Bob", nil, "", &suffix, nil, nil, &annotation); got != "Bob (Neighbor) (Friend)" {
+		t.Fatal(got)
+	}
+	if got := PresentationName("Bob", nil, "", &suffix, nil, &override, &annotation); got != "Bob Neighbor (Friend)" {
+		t.Fatal(got)
+	}
+	blank := "  "
+	if got := PresentationName("", nil, "", nil, &contactsync.Organization{Name: "Acme"}, &blank, &blank); got != "Acme" {
+		t.Fatal(got)
+	}
+}
+
 func newMemStore() *memStore {
 	return &memStore{items: make(map[uuid.UUID]*Person)}
 }

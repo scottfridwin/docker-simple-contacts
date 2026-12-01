@@ -189,8 +189,16 @@ A `Person` has:
   either `first_name` or `organization.name` must be non-blank)
 - `middle_names` (optional ordered array of strings)
 - `suffix` (optional name suffix/context, synchronized with Google's `honorificSuffix`)
-- `display_name` (read-only; derived from the name parts, or from the
-  organization name when there is no personal name)
+- `display_name_override` and `annotation` (optional nullable strings, each
+  at most 255 UTF-8 bytes). A non-blank override replaces the derived name for
+  presentation without changing canonical names; the real suffix follows it.
+  A non-blank annotation is appended in parentheses. Empty or whitespace-only
+  inputs are stored as absent; non-blank values retain their original
+  whitespace. PATCH omission preserves each field; `null` or whitespace-only
+  input clears it.
+- `display_name` (read-only effective presentation; otherwise derived from name
+  parts, or the organization name when there is no personal name). Existing
+  derived suffix behavior remains unchanged without an override.
 - `nickname`, `pronouns` (optional strings)
 - `birthdate` (optional ISO-8601 date string, `YYYY-MM-DD`)
 - `emails` (optional array of labeled entries, max 10: `{label, value}`, value
@@ -201,7 +209,9 @@ A `Person` has:
   city, region, postal_code, country}`)
 - `organization` (optional single object: `{name, title, department}`)
 - `notes` (optional free-text string, max 4096 chars)
-- `custom_fields` (JSONB map)
+- `custom_fields` (JSONB map). New keys beginning with
+  `contacts_name_presentation` are reserved for Google sync metadata;
+  existing colliding local keys are preserved.
 - `labels` (optional array of freeform tag strings, max 25, 64 chars each -
   a CATEGORIES/tag-style feature, not a shared/renameable entity) - syncs
   bidirectionally with Google Contacts as contact group ("Label")
@@ -316,7 +326,10 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
 - Public homepage purpose page: `GET /` remains readable without authentication and
   explains what the app does (required for Google OAuth verification)
 - List defaults: page size 25 (max 100), default sort `last_name, first_name asc`,
-  filters `first_name`, `last_name`, and `favorite` (boolean).
+  filters `first_name`, `last_name`, and `favorite` (boolean). Each name filter
+  also matches substrings of `display_name_override`, case-insensitively;
+  the default sort still uses canonical names. Explicit `display_name` sorting
+  uses the effective presentation.
 - The recycle bin lists soft-deleted contacts and supports restoring or permanently
   deleting them before the retention purge.
 - OpenAPI specification: [api/openapi.yaml](api/openapi.yaml) (validated in CI).
@@ -330,6 +343,25 @@ Google callback behavior:
 - Browser callback requests receive a human-friendly completion page and popup
   close flow.
 - API clients requesting JSON receive JSON account data.
+
+### Google name presentation
+
+When a display-name override is set, Google receives its whitespace-separated
+first, middle and last parts as the corresponding name fields. The real suffix
+and parenthesized annotation are rendered in `honorificSuffix`. Chunked
+`userDefined` metadata under the reserved `contacts_name_presentation` prefix
+stores the canonical name and exported projection. Google-side name edits
+change the override while preserving the canonical name.
+Successful imports acknowledge the edit in Google metadata so a later pull
+does not replay it over a newer local override.
+
+If that metadata is missing or invalid, a linked contact's existing local name
+is preserved and the problem is logged. Canonical-name recovery from Google
+alone is impossible without the metadata. Google-side suffix edits with
+presentation metadata are ambiguous: the local suffix and annotation are
+preserved and the ambiguity is logged. Existing local custom fields colliding
+with the reserved prefix are retained, but Google export fails explicitly
+until those fields are removed via the API.
 
 ### Diagnosing Google sync issues
 

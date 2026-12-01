@@ -226,6 +226,82 @@ describe('App sync integration', () => {
     expect(payload.updated_at).toBe('2026-01-01T00:00:00Z');
   });
 
+  it('creates a contact with the entered suffix, display name, and annotation', async () => {
+    render(<App />);
+
+    await userEvent.click(await screen.findByRole('button', { name: /add contact/i }));
+    await userEvent.type(screen.getByLabelText('First name'), 'Ada');
+    await userEvent.type(screen.getByLabelText('Last name'), 'Lovelace');
+    await userEvent.type(screen.getByLabelText('Suffix'), 'Jr.');
+    await userEvent.type(screen.getByLabelText('Display Name'), ' Augusta Byron ');
+    await userEvent.type(screen.getByLabelText('Annotation'), ' Mathematician ');
+    await userEvent.click(screen.getByRole('button', { name: /save/i }));
+
+    await waitFor(() => expect(mocks.createPerson).toHaveBeenCalledTimes(1));
+    expect(mocks.createPerson.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        suffix: 'Jr.',
+        display_name_override: ' Augusta Byron ',
+        annotation: ' Mathematician ',
+      }),
+    );
+  });
+
+  it('clears suffix, display name, and annotation when their edit fields are emptied', async () => {
+    const person = {
+      id: 'p1',
+      first_name: 'Ada',
+      middle_names: [],
+      last_name: 'Lovelace',
+      suffix: 'Jr.',
+      display_name_override: 'Augusta Byron',
+      annotation: 'Mathematician',
+      display_name: 'Ada Lovelace',
+      emails: [],
+      phone_numbers: [],
+      addresses: [],
+      custom_fields: {
+        contacts_pronouns: 'they/them',
+        contacts_name_presentation: 'first chunk',
+        contacts_name_presentation_1: 'second chunk',
+      },
+      labels: [],
+      is_favorite: false,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    mocks.listPersons.mockImplementation((params?: { favorite?: boolean }) =>
+      Promise.resolve(
+        params?.favorite
+          ? { data: [], page: 1, page_size: 25, total: 0, total_pages: 0 }
+          : { data: [person], page: 1, page_size: 25, total: 1, total_pages: 1 },
+      ),
+    );
+    mocks.updatePerson.mockResolvedValue(person);
+
+    render(<App />);
+
+    await userEvent.click(await screen.findByRole('button', { name: /edit/i }));
+    await userEvent.clear(screen.getByLabelText('Suffix'));
+    await userEvent.clear(screen.getByLabelText('Display Name'));
+    await userEvent.clear(screen.getByLabelText('Annotation'));
+    await userEvent.click(screen.getByRole('button', { name: /save/i }));
+
+    await waitFor(() => expect(mocks.updatePerson).toHaveBeenCalledTimes(1));
+    expect(mocks.updatePerson.mock.calls[0][1]).toEqual(
+      expect.objectContaining({
+        suffix: null,
+        display_name_override: null,
+        annotation: null,
+        custom_fields: {
+          contacts_pronouns: 'they/them',
+          contacts_name_presentation: 'first chunk',
+          contacts_name_presentation_1: 'second chunk',
+        },
+      }),
+    );
+  });
+
   it('clears an organization when converting a business to a person', async () => {
     const person = {
       id: 'business1',

@@ -47,6 +47,8 @@ export interface Person {
   middle_names: string[];
   last_name: string;
   suffix?: string | null;
+  display_name_override?: string | null;
+  annotation?: string | null;
   display_name: string;
   nickname?: string | null;
   pronouns?: string | null;
@@ -109,7 +111,9 @@ export interface CreatePersonInput {
   first_name?: string;
   middle_names?: string[];
   last_name: string;
-  suffix?: string;
+  suffix?: string | null;
+  display_name_override?: string | null;
+  annotation?: string | null;
   nickname?: string;
   pronouns?: string;
   birthdate?: string;

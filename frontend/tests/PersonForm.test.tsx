@@ -68,6 +68,8 @@ describe('PersonForm', () => {
     await userEvent.type(screen.getByLabelText(/first name/i), 'Scott');
     await userEvent.type(screen.getByLabelText(/last name/i), 'Fridlund');
     await userEvent.type(screen.getByLabelText(/suffix/i), 'Jr.');
+    await userEvent.type(screen.getByLabelText('Display Name'), 'Scotty Fridlund');
+    await userEvent.type(screen.getByLabelText('Annotation'), 'Neighbor');
 
     await userEvent.click(screen.getByRole('button', { name: /add middle names/i }));
     await userEvent.type(screen.getByLabelText('Middle names 1'), 'A');
@@ -85,6 +87,8 @@ describe('PersonForm', () => {
       first_name: 'Scott',
       last_name: 'Fridlund',
       suffix: 'Jr.',
+      display_name_override: 'Scotty Fridlund',
+      annotation: 'Neighbor',
       nickname: '',
       pronouns: '',
       birthdate: '',
@@ -98,6 +102,63 @@ describe('PersonForm', () => {
       labels: [],
       sync_metadata: {},
     });
+  });
+
+  it('initializes presentation fields and preserves reserved Google metadata without exposing it', async () => {
+    const onSubmit = vi.fn();
+    const person = makePerson({
+      display_name_override: '  Scotty  ',
+      annotation: ' Neighbor ',
+      custom_fields: {
+        contacts_pronouns: 'they/them',
+        contacts_name_presentation: 'first chunk',
+        contacts_name_presentation_1: 'second chunk',
+        contacts_name_presentation_2: 'third chunk',
+        '  contacts_name_presentation_3': 'fourth chunk',
+      },
+    });
+
+    render(<PersonForm initial={person} onSubmit={onSubmit} onCancel={() => {}} />);
+
+    expect(screen.getByLabelText('Display Name')).toHaveValue('  Scotty  ');
+    expect(screen.getByLabelText('Annotation')).toHaveValue(' Neighbor ');
+    expect(screen.queryByLabelText('custom field key 0')).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: /save/i }));
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        display_name_override: '  Scotty  ',
+        annotation: ' Neighbor ',
+        custom_fields: {
+          contacts_pronouns: 'they/them',
+          contacts_name_presentation: 'first chunk',
+          contacts_name_presentation_1: 'second chunk',
+          contacts_name_presentation_2: 'third chunk',
+          '  contacts_name_presentation_3': 'fourth chunk',
+        },
+      }),
+    );
+  });
+
+  it('shows server validation errors beside Display Name and Annotation', () => {
+    render(
+      <PersonForm
+        serverErrors={{
+          display_name_override: 'Display Name is too long',
+          annotation: 'Annotation is too long',
+        }}
+        onSubmit={vi.fn()}
+        onCancel={() => {}}
+      />,
+    );
+
+    expect(screen.getByLabelText('Display Name').closest('.field')).toHaveTextContent(
+      'Display Name is too long',
+    );
+    expect(screen.getByLabelText('Annotation').closest('.field')).toHaveTextContent(
+      'Annotation is too long',
+    );
   });
 
   it('blocks submit on invalid custom field key', async () => {

@@ -371,7 +371,7 @@ func enqueueRelationshipChanges(ctx context.Context, tx pgx.Tx, ids []uuid.UUID)
 	rows, err := tx.Query(ctx, `
 		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns,
 		       birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields,
-		       is_favorite, labels, created_at, updated_at, deleted_at, owner_id, NULL::text
+		       is_favorite, labels, display_name_override, annotation, created_at, updated_at, deleted_at, owner_id, NULL::text
 		FROM persons WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL`, ids)
 	if err != nil {
 		return fmt.Errorf("loading relationship contacts: %w", err)
@@ -550,7 +550,7 @@ func (r *Repository) FindByDisplayName(ctx context.Context, name string) ([]Pers
 	}
 	q := `
 		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
-		       created_at, updated_at, deleted_at
+		       display_name_override, annotation, created_at, updated_at, deleted_at
 		FROM persons
 		WHERE display_name = $1 AND deleted_at IS NULL`
 	args := []any{name}
@@ -589,7 +589,7 @@ func (r *Repository) FindByExactName(ctx context.Context, firstName, lastName st
 	}
 	q := `
 		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
-		       created_at, updated_at, deleted_at
+		       display_name_override, annotation, created_at, updated_at, deleted_at
 		FROM persons
 		WHERE first_name = $1 AND last_name = $2 AND deleted_at IS NULL`
 	args := []any{firstName, lastName}

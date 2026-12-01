@@ -505,6 +505,50 @@ func TestCreatePersonSuccess(t *testing.T) {
 	}
 }
 
+func TestNamePresentationAPI(t *testing.T) {
+	h, _ := testRouter()
+	rec := doJSON(t, h, http.MethodPost, "/api/v1/persons", map[string]any{
+		"first_name": "John", "last_name": "Doe", "suffix": "Jr.",
+		"display_name_override": "Johnny Doe", "annotation": "Neighbor",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+	}
+	var p person.Person
+	if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.DisplayName != "Johnny Doe Jr. (Neighbor)" {
+		t.Fatalf("display name = %q", p.DisplayName)
+	}
+	path := "/api/v1/persons/" + p.ID.String()
+	rec = doJSON(t, h, http.MethodPatch, path, map[string]any{"display_name_override": nil})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch: %d %s", rec.Code, rec.Body.String())
+	}
+	p = person.Person{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.DisplayName != "John Doe (Neighbor)" || p.DisplayNameOverride != nil || p.Annotation == nil {
+		t.Fatalf("patch = %+v", p)
+	}
+	rec = doJSON(t, h, http.MethodPatch, path, map[string]any{"annotation": nil})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"display_name":"John Doe"`) {
+		t.Fatalf("clear: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, field := range []string{"display_name_override", "annotation"} {
+		rec = doJSON(t, h, http.MethodPatch, path, map[string]any{field: 1})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s wrong type: %d", field, rec.Code)
+		}
+		rec = doJSON(t, h, http.MethodPatch, path, map[string]any{field: strings.Repeat("é", 128)})
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("%s too long: %d", field, rec.Code)
+		}
+	}
+}
+
 func TestBusinessContactCreateAndUpdateValidation(t *testing.T) {
 	h, _ := testRouter()
 	rec := doJSON(t, h, http.MethodPost, "/api/v1/persons", map[string]any{

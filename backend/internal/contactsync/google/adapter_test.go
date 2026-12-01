@@ -295,7 +295,7 @@ func TestMultipleMiddleNamesRoundTripThroughGoogle(t *testing.T) {
 		},
 	}
 
-	out := toGooglePerson(record, "etag")
+	out := mustGooglePerson(t, record, "etag")
 	if len(out.Names) != 1 || out.Names[0].MiddleName != "Brewster Murray" {
 		t.Fatalf("exported MiddleName = %q, want %q", out.Names[0].MiddleName, "Brewster Murray")
 	}
@@ -310,7 +310,7 @@ func TestMultipleMiddleNamesRoundTripThroughGoogle(t *testing.T) {
 func TestBusinessContactGoogleRoundTrip(t *testing.T) {
 	org := &contactsync.Organization{Name: "Bob's Plumbing"}
 	record := personToRecord(person.Person{Organization: org}, "")
-	out := toGooglePerson(record, "")
+	out := mustGooglePerson(t, record, "")
 	if len(out.Names) != 0 || len(out.Organizations) != 1 || out.Organizations[0].Name != org.Name {
 		t.Fatalf("Google business = %+v", out)
 	}
@@ -362,7 +362,7 @@ func TestSuffixRoundTripsThroughGoogleAndClearsOnRemoteUpdate(t *testing.T) {
 		},
 	}
 
-	out := toGooglePerson(record, "etag")
+	out := mustGooglePerson(t, record, "etag")
 	if len(out.Names) != 1 || out.Names[0].HonorificSuffix != suffix {
 		t.Fatalf("exported HonorificSuffix = %q, want %q", out.Names[0].HonorificSuffix, suffix)
 	}
@@ -400,7 +400,7 @@ func TestPronounsRoundTripsViaReservedCustomField(t *testing.T) {
 		},
 	}
 
-	out := toGooglePerson(record, "etag")
+	out := mustGooglePerson(t, record, "etag")
 	var got string
 	for _, item := range out.UserDefined {
 		if item.Key == pronounsUserDefinedKey {
@@ -465,7 +465,7 @@ func TestToGooglePersonMapsNewContactFields(t *testing.T) {
 		},
 	}
 
-	out := toGooglePerson(record, "etag")
+	out := mustGooglePerson(t, record, "etag")
 	if len(out.EmailAddresses) != 1 || out.EmailAddresses[0].Value != "scott@example.com" || out.EmailAddresses[0].Type != "work" {
 		t.Fatalf("EmailAddresses = %+v", out.EmailAddresses)
 	}
@@ -966,7 +966,7 @@ func TestToGooglePersonMapsRelations(t *testing.T) {
 			}},
 		},
 	}
-	out := toGooglePerson(record, "etag")
+	out := mustGooglePerson(t, record, "etag")
 	if len(out.Relations) != 1 || out.Relations[0].Person != "Jane Doe" || out.Relations[0].Type != "spouse" {
 		t.Fatalf("Relations = %+v", out.Relations)
 	}

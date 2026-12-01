@@ -124,6 +124,46 @@ func TestBusinessContactPersistence(t *testing.T) {
 	}
 }
 
+func TestNamePresentationPersistenceAndSearch(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+	owner := createTestUser(t, ctx, pool, "presentation-"+uuid.NewString())
+	ctx = authn.WithUserID(ctx, owner)
+	svc := NewService(NewRepository(pool))
+	override, annotation, suffix := "Johnny Alias", "Neighbor", "Jr."
+	created, validation, err := svc.Create(ctx, CreateInput{FirstName: "John", LastName: "Doe", Suffix: &suffix, DisplayNameOverride: &override, Annotation: &annotation})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("create: %v %v", validation, err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DELETE FROM persons WHERE id = $1", created.ID) })
+	got, err := svc.Get(ctx, created.ID)
+	if err != nil || got.DisplayName != "Johnny Alias Jr. (Neighbor)" || got.DisplayNameOverride == nil || *got.DisplayNameOverride != override || got.Annotation == nil || *got.Annotation != annotation {
+		t.Fatalf("get: %+v %v", got, err)
+	}
+	for _, params := range []ListParams{
+		{FirstName: "ALIAS"}, {LastName: "johnny"}, {FirstName: "john", LastName: "alias"},
+		{FirstName: "john", LastName: "doe"},
+	} {
+		params.Page, params.PageSize = 1, 25
+		list, total, err := svc.List(ctx, params)
+		if err != nil || total != 1 || len(list) != 1 || list[0].ID != created.ID {
+			t.Fatalf("search %+v: %v %+v %v", params, total, list, err)
+		}
+	}
+	got, validation, err = svc.Update(ctx, created.ID, UpdateInput{DisplayNameOverrideSet: true, AnnotationSet: true})
+	if err != nil || validation.HasErrors() || got.DisplayName != "John Doe" || got.DisplayNameOverride != nil || got.Annotation != nil {
+		t.Fatalf("clear: %+v %v %v", got, validation, err)
+	}
+	got, err = svc.Get(ctx, created.ID)
+	if err != nil || got.DisplayNameOverride != nil || got.Annotation != nil {
+		t.Fatalf("get cleared: %+v %v", got, err)
+	}
+	list, total, err := svc.List(ctx, ListParams{Page: 1, PageSize: 25, LastName: "alias"})
+	if err != nil || total != 0 || len(list) != 0 {
+		t.Fatalf("search cleared: %d %+v %v", total, list, err)
+	}
+}
+
 func TestPhotoRevisionProtectsConcurrentReplacementAndAuthorization(t *testing.T) {
 	pool := newTestPool(t)
 	repo := NewRepository(pool)
