@@ -58,6 +58,7 @@ type PersonSnapshot struct {
 	FirstName    string         `json:"first_name"`
 	MiddleNames  []string       `json:"middle_names"`
 	LastName     string         `json:"last_name"`
+	Suffix       *string        `json:"suffix,omitempty"`
 	DisplayName  string         `json:"display_name"`
 	Nickname     *string        `json:"nickname,omitempty"`
 	Pronouns     *string        `json:"pronouns,omitempty"`

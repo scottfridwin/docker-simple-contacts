@@ -1345,6 +1345,10 @@ func fieldAwareUpdate(fields map[string]contactsync.FieldState, remoteModel pers
 		update.LastName = stringPtr(remoteModel.LastName)
 		update.LastNameSet = true
 	}
+	if fieldIsSet(fields, "suffix") {
+		update.Suffix = remoteModel.Suffix
+		update.SuffixSet = true
+	}
 	if fieldIsSet(fields, "nickname") {
 		update.Nickname = remoteModel.Nickname
 		update.NicknameSet = true
@@ -1484,6 +1488,7 @@ func snapshotToRecord(snapshot contactsync.PersonSnapshot) contactsync.Record {
 	record.Fields["first_name"] = contactsync.FieldState{IsSet: true, Value: snapshot.FirstName, UpdatedAt: snapshot.UpdatedAt}
 	record.Fields["middle_names"] = contactsync.FieldState{IsSet: true, Value: append([]string(nil), snapshot.MiddleNames...), UpdatedAt: snapshot.UpdatedAt}
 	record.Fields["last_name"] = contactsync.FieldState{IsSet: true, Value: snapshot.LastName, UpdatedAt: snapshot.UpdatedAt}
+	record.Fields["suffix"] = contactsync.FieldState{IsSet: true, Value: snapshot.Suffix, UpdatedAt: snapshot.UpdatedAt}
 	record.Fields["phone_numbers"] = contactsync.FieldState{IsSet: true, Value: append([]contactsync.LabeledValue(nil), snapshot.PhoneNumbers...), UpdatedAt: snapshot.UpdatedAt}
 	record.Fields["emails"] = contactsync.FieldState{IsSet: true, Value: append([]contactsync.LabeledValue(nil), snapshot.Emails...), UpdatedAt: snapshot.UpdatedAt}
 	record.Fields["addresses"] = contactsync.FieldState{IsSet: true, Value: append([]contactsync.Address(nil), snapshot.Addresses...), UpdatedAt: snapshot.UpdatedAt}
@@ -1522,6 +1527,7 @@ func personToRecord(p person.Person, externalID string) contactsync.Record {
 			"first_name":    {IsSet: true, Value: p.FirstName, UpdatedAt: p.UpdatedAt},
 			"middle_names":  {IsSet: true, Value: append([]string(nil), p.MiddleNames...), UpdatedAt: p.UpdatedAt},
 			"last_name":     {IsSet: true, Value: p.LastName, UpdatedAt: p.UpdatedAt},
+			"suffix":        {IsSet: true, Value: p.Suffix, UpdatedAt: p.UpdatedAt},
 			"phone_numbers": {IsSet: true, Value: append([]contactsync.LabeledValue(nil), p.PhoneNumbers...), UpdatedAt: p.UpdatedAt},
 			"emails":        {IsSet: true, Value: append([]contactsync.LabeledValue(nil), p.Emails...), UpdatedAt: p.UpdatedAt},
 			"addresses":     {IsSet: true, Value: append([]contactsync.Address(nil), p.Addresses...), UpdatedAt: p.UpdatedAt},
@@ -1585,6 +1591,9 @@ func remoteToLocal(record contactsync.ProviderRecord) (person.CreateInput, *uuid
 	}
 	if birthdate := fieldString(record.Record.Fields, "birthdate"); birthdate != "" {
 		create.Birthdate = &birthdate
+	}
+	if suffix := fieldString(record.Record.Fields, "suffix"); suffix != "" {
+		create.Suffix = &suffix
 	}
 	localIDRaw := fieldString(record.Record.Fields, "local_id")
 	if localIDRaw == "" {
@@ -1838,11 +1847,12 @@ type googleSource struct {
 }
 
 type googleName struct {
-	DisplayName string `json:"displayName"`
-	GivenName   string `json:"givenName"`
-	MiddleName  string `json:"middleName"`
-	FamilyName  string `json:"familyName"`
-	Metadata    struct {
+	DisplayName     string `json:"displayName"`
+	GivenName       string `json:"givenName"`
+	MiddleName      string `json:"middleName"`
+	FamilyName      string `json:"familyName"`
+	HonorificSuffix string `json:"honorificSuffix"`
+	Metadata        struct {
 		Primary bool `json:"primary"`
 	} `json:"metadata"`
 }
@@ -2054,6 +2064,7 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 	}
 	fields["middle_names"] = contactsync.FieldState{IsSet: true, Value: middle, UpdatedAt: updatedAt}
 	fields["last_name"] = contactsync.FieldState{IsSet: name.FamilyName != "", Value: name.FamilyName, UpdatedAt: updatedAt}
+	fields["suffix"] = contactsync.FieldState{IsSet: len(in.Names) > 0, Value: name.HonorificSuffix, UpdatedAt: updatedAt}
 	phones := make([]contactsync.LabeledValue, 0, len(in.PhoneNumbers))
 	for _, number := range in.PhoneNumbers {
 		if strings.TrimSpace(number.Value) != "" {
@@ -2232,6 +2243,7 @@ func toGooglePerson(record contactsync.Record, etag string) googlePerson {
 	if value := fieldString(record.Fields, "birthdate"); value != "" {
 		birthdate = &value
 	}
+	suffix := fieldString(record.Fields, "suffix")
 	userDefined := []googleUserDefined{}
 	for key, value := range fieldCustomFields(record.Fields, "custom_fields") {
 		key = strings.TrimSpace(key)
@@ -2259,9 +2271,10 @@ func toGooglePerson(record contactsync.Record, etag string) googlePerson {
 		ResourceName: record.ExternalID,
 		ETag:         etag,
 		Names: []googleName{{
-			GivenName:  firstName,
-			MiddleName: middleName,
-			FamilyName: lastName,
+			GivenName:       firstName,
+			MiddleName:      middleName,
+			FamilyName:      lastName,
+			HonorificSuffix: suffix,
 		}},
 		Nicknames:      nicknames,
 		EmailAddresses: emailValues,

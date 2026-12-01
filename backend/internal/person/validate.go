@@ -66,6 +66,9 @@ func ValidateCreate(in CreateInput) ValidationErrors {
 	if in.Pronouns != nil {
 		errs = append(errs, validateOptionalShortField("pronouns", *in.Pronouns)...)
 	}
+	if in.Suffix != nil {
+		errs = append(errs, validateOptionalShortField("suffix", *in.Suffix)...)
+	}
 	if in.Birthdate != nil {
 		errs = append(errs, validateBirthdate(*in.Birthdate)...)
 	}
@@ -100,6 +103,9 @@ func ValidateUpdate(in UpdateInput) ValidationErrors {
 	}
 	if in.PronounsSet && in.Pronouns != nil {
 		errs = append(errs, validateOptionalShortField("pronouns", *in.Pronouns)...)
+	}
+	if in.SuffixSet && in.Suffix != nil {
+		errs = append(errs, validateOptionalShortField("suffix", *in.Suffix)...)
 	}
 	if in.BirthdateSet && in.Birthdate != nil {
 		errs = append(errs, validateBirthdate(*in.Birthdate)...)

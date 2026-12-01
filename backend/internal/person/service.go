@@ -106,6 +106,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Person, Validati
 		FirstName:    in.FirstName,
 		MiddleNames:  middleNames,
 		LastName:     in.LastName,
+		Suffix:       in.Suffix,
 		DisplayName:  DeriveDisplayName(in.FirstName, middleNames, in.LastName),
 		Nickname:     in.Nickname,
 		Pronouns:     in.Pronouns,
@@ -446,6 +447,9 @@ func applyUpdate(current *Person, in UpdateInput) {
 	}
 	if in.LastNameSet && in.LastName != nil {
 		current.LastName = *in.LastName
+	}
+	if in.SuffixSet {
+		current.Suffix = in.Suffix
 	}
 	if in.MiddleNamesSet {
 		if in.MiddleNames != nil {

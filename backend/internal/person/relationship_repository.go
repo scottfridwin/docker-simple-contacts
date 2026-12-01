@@ -369,7 +369,7 @@ func (r *Repository) DeleteRelationship(ctx context.Context, personID, relations
 // relationship mutation so neither side can miss its export.
 func enqueueRelationshipChanges(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) error {
 	rows, err := tx.Query(ctx, `
-		SELECT id, first_name, middle_names, last_name, display_name, nickname, pronouns,
+		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns,
 		       birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields,
 		       is_favorite, labels, created_at, updated_at, deleted_at, owner_id, NULL::text
 		FROM persons WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL`, ids)
@@ -549,7 +549,7 @@ func (r *Repository) FindByDisplayName(ctx context.Context, name string) ([]Pers
 		return nil, nil
 	}
 	q := `
-		SELECT id, first_name, middle_names, last_name, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
+		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
 		       created_at, updated_at, deleted_at
 		FROM persons
 		WHERE display_name = $1 AND deleted_at IS NULL`
@@ -588,7 +588,7 @@ func (r *Repository) FindByExactName(ctx context.Context, firstName, lastName st
 		return nil, nil
 	}
 	q := `
-		SELECT id, first_name, middle_names, last_name, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
+		SELECT id, first_name, middle_names, last_name, suffix, display_name, nickname, pronouns, birthdate, emails, phone_numbers, addresses, organization, notes, custom_fields, is_favorite, labels,
 		       created_at, updated_at, deleted_at
 		FROM persons
 		WHERE first_name = $1 AND last_name = $2 AND deleted_at IS NULL`

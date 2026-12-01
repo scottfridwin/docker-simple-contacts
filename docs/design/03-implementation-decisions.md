@@ -433,8 +433,9 @@ without data loss, the following first-class fields were added:
 
 Explicitly deferred (not implemented, revisit only with a new design
 decision): contact relations (e.g. spouse/child), non-birthday events (e.g.
-anniversary), Google-only contact group/label sync, name prefix/suffix,
-phonetic names.
+anniversary), Google-only contact group/label sync, name prefix, phonetic
+names. Name suffix is supported as a plain optional Person field and maps to
+Google's `names.honorificSuffix`.
 
 Also fixed as part of this work: `nickname` and `birthdate` already existed on
 the Person model but were never mapped to/from Google's People API

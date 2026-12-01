@@ -16,6 +16,7 @@ type Person struct {
 	FirstName         string                     `json:"first_name"`
 	MiddleNames       []string                   `json:"middle_names"`
 	LastName          string                     `json:"last_name"`
+	Suffix            *string                    `json:"suffix,omitempty"`
 	DisplayName       string                     `json:"display_name"`
 	Nickname          *string                    `json:"nickname,omitempty"`
 	Pronouns          *string                    `json:"pronouns,omitempty"`
@@ -53,6 +54,7 @@ type CreateInput struct {
 	FirstName    string                     `json:"first_name"`
 	MiddleNames  []string                   `json:"middle_names"`
 	LastName     string                     `json:"last_name"`
+	Suffix       *string                    `json:"suffix"`
 	Nickname     *string                    `json:"nickname"`
 	Pronouns     *string                    `json:"pronouns"`
 	Birthdate    *string                    `json:"birthdate"`
@@ -72,6 +74,7 @@ type UpdateInput struct {
 	FirstName         *string
 	MiddleNames       *[]string
 	LastName          *string
+	Suffix            *string
 	Nickname          *string
 	Pronouns          *string
 	Birthdate         *string
@@ -88,6 +91,7 @@ type UpdateInput struct {
 	FirstNameSet         bool
 	MiddleNamesSet       bool
 	LastNameSet          bool
+	SuffixSet            bool
 	NicknameSet          bool
 	PronounsSet          bool
 	BirthdateSet         bool
@@ -139,6 +143,7 @@ func (p Person) Snapshot(ownerID *uuid.UUID) contactsync.PersonSnapshot {
 		FirstName:    p.FirstName,
 		MiddleNames:  append([]string(nil), p.MiddleNames...),
 		LastName:     p.LastName,
+		Suffix:       p.Suffix,
 		DisplayName:  p.DisplayName,
 		Nickname:     p.Nickname,
 		Pronouns:     p.Pronouns,

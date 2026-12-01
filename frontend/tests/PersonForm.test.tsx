@@ -40,6 +40,7 @@ describe('PersonForm', () => {
 
     await userEvent.type(screen.getByLabelText(/first name/i), 'Scott');
     await userEvent.type(screen.getByLabelText(/last name/i), 'Fridlund');
+    await userEvent.type(screen.getByLabelText(/suffix/i), 'Jr.');
 
     await userEvent.click(screen.getByRole('button', { name: /add middle names/i }));
     await userEvent.type(screen.getByLabelText('Middle names 1'), 'A');
@@ -56,6 +57,7 @@ describe('PersonForm', () => {
     expect(onSubmit).toHaveBeenCalledWith({
       first_name: 'Scott',
       last_name: 'Fridlund',
+      suffix: 'Jr.',
       nickname: '',
       pronouns: '',
       birthdate: '',
