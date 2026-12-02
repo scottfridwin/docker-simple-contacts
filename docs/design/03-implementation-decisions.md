@@ -504,7 +504,11 @@ relationships need to be supported, we can add more as the app evolves").
   decision, to avoid fuzzy-matching false positives. Google relation types we
   don't support (friend, relative, manager, assistant, referredBy, colleague,
   etc.) are silently skipped on import, consistent with no custom-type
-  support.
+  support. Google provides no stable relationship ID, so sync collapses
+  repeated entries with the same type and trimmed name in one payload and
+  exports identical name-only rows only once. Distinct linked contacts with
+  the same display name remain separate on export; identical name-only rows
+  cannot be distinguished as separate people during a Google round trip.
 
 Favorites: `Person.is_favorite` is viewer-specific, including for shared
 contacts. Owners retain existing favorites; share recipients start
