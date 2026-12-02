@@ -293,8 +293,9 @@ still equals the locally-added note (not wiped/emptied).
 ## 9. Conflicting modifications to the same contact
 
 **Setup:** Same field changed differently on both sides within the same
-window - e.g. app: last name → "Smith"; Google (nearly simultaneously):
-last name → "Smyth".
+window - e.g. app: notes → "Local edit"; Google (nearly simultaneously):
+notes → "Google edit". Name edits on contacts exported with presentation
+metadata are treated as Display Name overrides, not canonical last-name edits.
 
 **Expected:** Identical mechanism to scenario 8 (whole-record LWW by
 timestamp) - there's no field-level "same field, most-recent-wins" logic
@@ -305,8 +306,8 @@ value. There's no logged conflict, no user-facing warning, and no "resolve
 deterministically and log for review" (which the design doc calls for) -
 it's silent.
 
-**Verify:** Confirm the final value matches whichever side actually has the
-later timestamp, and confirm nothing is logged/surfaced about the conflict
+**Verify:** Confirm the final notes value matches whichever side actually has
+the later timestamp, and confirm nothing is logged/surfaced about the conflict
 having occurred (current gap vs. design intent, worth deciding to fix or
 accept).
 
@@ -487,3 +488,16 @@ Google) or should instead respect the local delete and skip re-creating it.
     has the old name or Google omits the relation. Remove the link in Contacts
     and confirm stale Google names do not recreate it; recreate the link and
     confirm subsequent stale names do not replace it.
+
+24. **Display-name projection and compatibility.** Confirm the app computes
+    names using override, nickname plus last name, first plus last plus
+    suffix, then organization name; middle names are never included, and
+    annotation is appended exactly once. Verify Google exports the resulting
+    display name only in `givenName`, with the other name components empty,
+    while reserved version 2 metadata restores all canonical fields. Edit a
+    Google name for a contact with and without a pre-existing override and
+    confirm it becomes the local override without changing canonical names.
+    Change the parenthesized annotation remotely and confirm the local
+    annotation is retained and not duplicated. Confirm legacy version 1
+    metadata remains readable and that the migration's cursor reset causes
+    existing linked Google contacts to be re-exported.

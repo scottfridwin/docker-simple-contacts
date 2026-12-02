@@ -518,7 +518,7 @@ func TestNamePresentationAPI(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
 		t.Fatal(err)
 	}
-	if p.DisplayName != "Johnny Doe Jr. (Neighbor)" {
+	if p.DisplayName != "Johnny Doe (Neighbor)" {
 		t.Fatalf("display name = %q", p.DisplayName)
 	}
 	path := "/api/v1/persons/" + p.ID.String()
@@ -530,11 +530,11 @@ func TestNamePresentationAPI(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
 		t.Fatal(err)
 	}
-	if p.DisplayName != "John Doe (Neighbor)" || p.DisplayNameOverride != nil || p.Annotation == nil {
+	if p.DisplayName != "John Doe Jr. (Neighbor)" || p.DisplayNameOverride != nil || p.Annotation == nil {
 		t.Fatalf("patch = %+v", p)
 	}
 	rec = doJSON(t, h, http.MethodPatch, path, map[string]any{"annotation": nil})
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"display_name":"John Doe"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"display_name":"John Doe Jr."`) {
 		t.Fatalf("clear: %d %s", rec.Code, rec.Body.String())
 	}
 	for _, field := range []string{"display_name_override", "annotation"} {

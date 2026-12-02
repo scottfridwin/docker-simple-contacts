@@ -137,7 +137,7 @@ func TestNamePresentationPersistenceAndSearch(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DELETE FROM persons WHERE id = $1", created.ID) })
 	got, err := svc.Get(ctx, created.ID)
-	if err != nil || got.DisplayName != "Johnny Alias Jr. (Neighbor)" || got.DisplayNameOverride == nil || *got.DisplayNameOverride != override || got.Annotation == nil || *got.Annotation != annotation {
+	if err != nil || got.DisplayName != "Johnny Alias (Neighbor)" || got.DisplayNameOverride == nil || *got.DisplayNameOverride != override || got.Annotation == nil || *got.Annotation != annotation {
 		t.Fatalf("get: %+v %v", got, err)
 	}
 	for _, params := range []ListParams{
@@ -151,7 +151,7 @@ func TestNamePresentationPersistenceAndSearch(t *testing.T) {
 		}
 	}
 	got, validation, err = svc.Update(ctx, created.ID, UpdateInput{DisplayNameOverrideSet: true, AnnotationSet: true})
-	if err != nil || validation.HasErrors() || got.DisplayName != "John Doe" || got.DisplayNameOverride != nil || got.Annotation != nil {
+	if err != nil || validation.HasErrors() || got.DisplayName != "John Doe Jr." || got.DisplayNameOverride != nil || got.Annotation != nil {
 		t.Fatalf("clear: %+v %v %v", got, validation, err)
 	}
 	got, err = svc.Get(ctx, created.ID)

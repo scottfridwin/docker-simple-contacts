@@ -127,46 +127,49 @@ type ListParams struct {
 	Favorite  *bool
 }
 
-// DeriveDisplayName builds a display name from the name parts when the caller
-// does not supply one. Middle names are joined in order, and a suffix is shown
-// as context when no last name is available.
-func DeriveDisplayName(firstName string, middleNames []string, lastName string, suffix *string, org *contactsync.Organization) string {
-	parts := make([]string, 0, len(middleNames)+2)
-	if firstName != "" {
-		parts = append(parts, firstName)
+// DeriveDisplayName builds a display name from the primary name parts,
+// preferring a nickname when one is present. Middle names are intentionally
+// excluded from the default presentation.
+func DeriveDisplayName(firstName, lastName string, suffix, nickname *string, org *contactsync.Organization) string {
+	firstName = strings.TrimSpace(firstName)
+	lastName = strings.TrimSpace(lastName)
+	if nickname != nil && strings.TrimSpace(*nickname) != "" && (firstName != "" || lastName != "") {
+		return strings.TrimSpace(strings.Join([]string{strings.TrimSpace(*nickname), lastName}, " "))
 	}
-	for _, m := range middleNames {
-		if strings.TrimSpace(m) != "" {
-			parts = append(parts, m)
+	if firstName != "" || lastName != "" {
+		parts := []string{firstName, lastName}
+		if suffix != nil && strings.TrimSpace(*suffix) != "" {
+			parts = append(parts, strings.TrimSpace(*suffix))
 		}
+		return strings.Join(nonEmptyStrings(parts), " ")
 	}
-	if lastName != "" {
-		parts = append(parts, lastName)
-	}
-	displayName := strings.Join(parts, " ")
-	if strings.TrimSpace(displayName) == "" && org != nil {
+	if org != nil {
 		return strings.TrimSpace(org.Name)
 	}
-	if lastName == "" && suffix != nil && strings.TrimSpace(*suffix) != "" {
-		displayName += " (" + strings.TrimSpace(*suffix) + ")"
-	}
-	return displayName
+	return ""
 }
 
-// PresentationName adds optional presentation fields without changing the
-// legacy derived-name behavior when they are absent.
-func PresentationName(firstName string, middleNames []string, lastName string, suffix *string, org *contactsync.Organization, override, annotation *string) string {
-	name := DeriveDisplayName(firstName, middleNames, lastName, suffix, org)
+// PresentationName applies the explicit display-name override and annotation
+// to the default name presentation.
+func PresentationName(firstName, lastName string, suffix, nickname *string, org *contactsync.Organization, override, annotation *string) string {
+	name := DeriveDisplayName(firstName, lastName, suffix, nickname, org)
 	if override != nil && strings.TrimSpace(*override) != "" {
 		name = strings.TrimSpace(*override)
-		if suffix != nil && strings.TrimSpace(*suffix) != "" {
-			name += " " + strings.TrimSpace(*suffix)
-		}
 	}
 	if annotation != nil && strings.TrimSpace(*annotation) != "" {
 		name += " (" + strings.TrimSpace(*annotation) + ")"
 	}
 	return name
+}
+
+func nonEmptyStrings(values []string) []string {
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if value != "" {
+			result = append(result, value)
+		}
+	}
+	return result
 }
 
 // Snapshot converts a Person into a provider-neutral sync snapshot.

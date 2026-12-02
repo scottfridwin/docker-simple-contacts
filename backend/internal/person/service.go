@@ -111,7 +111,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Person, Validati
 		Suffix:              in.Suffix,
 		DisplayNameOverride: in.DisplayNameOverride,
 		Annotation:          in.Annotation,
-		DisplayName:         PresentationName(in.FirstName, middleNames, in.LastName, in.Suffix, in.Organization, in.DisplayNameOverride, in.Annotation),
+		DisplayName:         PresentationName(in.FirstName, in.LastName, in.Suffix, in.Nickname, in.Organization, in.DisplayNameOverride, in.Annotation),
 		Nickname:            in.Nickname,
 		Pronouns:            in.Pronouns,
 		Birthdate:           in.Birthdate,
@@ -540,7 +540,7 @@ func applyUpdate(current *Person, in UpdateInput) {
 		current.IsFavorite = *in.IsFavorite
 	}
 	// Always re-derive display name from current name parts.
-	current.DisplayName = PresentationName(current.FirstName, current.MiddleNames, current.LastName, current.Suffix, current.Organization, current.DisplayNameOverride, current.Annotation)
+	current.DisplayName = PresentationName(current.FirstName, current.LastName, current.Suffix, current.Nickname, current.Organization, current.DisplayNameOverride, current.Annotation)
 }
 
 func (s *Service) notify(ctx context.Context, kind contactsync.ChangeKind, p *Person) {

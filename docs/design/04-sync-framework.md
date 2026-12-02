@@ -273,19 +273,27 @@ that exercises the real `Adapter.Sync()` against a real Postgres-backed
 
 ### Google name presentation
 
-A display-name override is split on whitespace into Google first, middle and
-last name fields; the real suffix and parenthesized annotation are rendered in
-`honorificSuffix`. Chunked `userDefined` metadata using the reserved
-`contacts_name_presentation` prefix stores the canonical name and exported
-projection. With valid metadata, Google-side name edits update the override
-without changing canonical names. A successful import updates the metadata
-snapshot without rewriting Google name fields, so later pulls do not replay
-an already-imported edit over a newer local override. Google-side suffix edits are ambiguous when
-presentation metadata is present: retain the local suffix and annotation and
-log the ambiguity.
+A contact's effective `display_name` is exported in Google's single writable
+`givenName` component; `middleName`, `familyName`, and `honorificSuffix` are
+empty. Google's native nickname and organization fields remain separate.
+Version 2 chunked `userDefined` metadata using the reserved
+`contacts_name_presentation` prefix preserves canonical first, middle, and
+last names, suffix, nickname, organization name, override, annotation, and
+the exported projection. Version 1 metadata remains readable. With valid
+metadata, Google-side visible-name edits update the local override without
+changing canonical names or annotation. A successful import acknowledges the
+edit and restores the current projection, so later pulls do not replay an
+already-imported edit over a newer local override. If the remote parenthesized
+annotation changes, retain the local annotation and log the ambiguity.
+Google-side suffix-component edits are ambiguous: retain the local suffix and
+annotation and log the ambiguity.
 
-`last_name` is optional. Google export/import preserves an empty family name
-instead of substituting a placeholder.
+Migration `000023_display_name_projection` recomputes persisted display names
+and clears all Google account cursors. Each account's next sync re-exports its
+linked contacts using the new projection.
+
+`last_name` is optional. Incoming Google contacts without valid presentation
+metadata preserve an empty family name instead of substituting a placeholder.
 
 For linked contacts, missing or invalid metadata preserves the existing local
 name and is logged. Canonical-name recovery from Google alone is impossible

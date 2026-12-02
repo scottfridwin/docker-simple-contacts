@@ -539,7 +539,7 @@ components:
         suffix: { type: string, maxLength: 255, nullable: true }
         display_name_override: { type: string, maxLength: 255, nullable: true, description: "Optional presentation override, limited to 255 UTF-8 bytes. Blank input becomes null; nonblank input is preserved." }
         annotation: { type: string, maxLength: 255, nullable: true, description: "Optional contextual annotation, limited to 255 UTF-8 bytes. Blank input becomes null; nonblank input is preserved." }
-        display_name: { type: string, readOnly: true, description: "Effective name: override with real suffix, or derived name; non-blank annotation is appended in parentheses." }
+        display_name: { type: string, readOnly: true, description: "Read-only presentation: nonblank override; otherwise nickname plus last name; otherwise first name, last name, and suffix; otherwise organization name. Middle names are excluded. Nonblank annotation is appended in parentheses." }
         nickname: { type: string, nullable: true }
         pronouns: { type: string, nullable: true }
         birthdate: { type: string, format: date, nullable: true }

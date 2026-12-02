@@ -281,11 +281,9 @@ func TestRemoteToLocalProducesUpdatableMiddleNames(t *testing.T) {
 	}
 }
 
-// TestMultipleMiddleNamesRoundTripThroughGoogle guards a real data-loss gap:
-// Google's People API has only one middleName string, unlike our ordered
-// middle_names array - exporting used to take only the first local middle
-// name, silently dropping the rest, so rebuilding from Google after losing
-// the local database would have lost every middle name past the first.
+// TestMultipleMiddleNamesRoundTripThroughGoogle ensures canonical middle
+// names survive even though the Google display projection does not expose
+// them as visible name components.
 func TestMultipleMiddleNamesRoundTripThroughGoogle(t *testing.T) {
 	record := contactsync.Record{
 		Fields: map[string]contactsync.FieldState{
@@ -296,11 +294,11 @@ func TestMultipleMiddleNamesRoundTripThroughGoogle(t *testing.T) {
 	}
 
 	out := mustGooglePerson(t, record, "etag")
-	if len(out.Names) != 1 || out.Names[0].MiddleName != "Brewster Murray" {
-		t.Fatalf("exported MiddleName = %q, want %q", out.Names[0].MiddleName, "Brewster Murray")
+	if len(out.Names) != 1 || out.Names[0].GivenName != "Grace Hopper" || out.Names[0].MiddleName != "" {
+		t.Fatalf("exported Google name = %+v", out.Names)
 	}
 
-	imported := toProviderRecord(googlePerson{ResourceName: "people/c1", Names: out.Names}, nil)
+	imported := toProviderRecord(out, nil)
 	create, _ := remoteToLocal(imported)
 	if len(create.MiddleNames) != 2 || create.MiddleNames[0] != "Brewster" || create.MiddleNames[1] != "Murray" {
 		t.Fatalf("re-imported MiddleNames = %+v, want [Brewster Murray]", create.MiddleNames)
@@ -347,7 +345,8 @@ func TestBusinessContactGoogleRoundTrip(t *testing.T) {
 	org := &contactsync.Organization{Name: "Bob's Plumbing"}
 	record := personToRecord(person.Person{Organization: org}, "")
 	out := mustGooglePerson(t, record, "")
-	if len(out.Names) != 0 || len(out.Organizations) != 1 || out.Organizations[0].Name != org.Name {
+	if len(out.Names) != 1 || out.Names[0].GivenName != org.Name ||
+		len(out.Organizations) != 1 || out.Organizations[0].Name != org.Name {
 		t.Fatalf("Google business = %+v", out)
 	}
 	imported := toProviderRecord(out, nil)
@@ -399,8 +398,8 @@ func TestSuffixRoundTripsThroughGoogleAndClearsOnRemoteUpdate(t *testing.T) {
 	}
 
 	out := mustGooglePerson(t, record, "etag")
-	if len(out.Names) != 1 || out.Names[0].HonorificSuffix != suffix {
-		t.Fatalf("exported HonorificSuffix = %q, want %q", out.Names[0].HonorificSuffix, suffix)
+	if len(out.Names) != 1 || out.Names[0].GivenName != "Ada Lovelace Jr." || out.Names[0].HonorificSuffix != "" {
+		t.Fatalf("exported Google name = %+v", out.Names)
 	}
 
 	imported := toProviderRecord(googlePerson{

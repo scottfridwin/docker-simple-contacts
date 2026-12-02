@@ -1057,3 +1057,27 @@ a dry-run update returns the record's existing `ExternalID` unchanged.
 - The `contacts_name_presentation` prefix is reserved for chunked Google
   `userDefined` name metadata. New custom-field keys with that prefix are
   rejected; already-existing local keys are retained rather than deleted.
+
+### Updated name presentation and Google projection
+
+This decision supersedes the earlier name-presentation behavior above.
+`display_name` is computed in this order: nonblank `display_name_override`;
+otherwise nickname plus last name; otherwise first name, last name, and suffix;
+otherwise organization name. Middle names are not displayed. A nonblank
+annotation is appended in parentheses to the selected base name. An explicit
+override does not implicitly append the canonical suffix.
+
+Google Contacts receives the full `display_name` in its writable
+`givenName` component, with `middleName`, `familyName`, and `honorificSuffix`
+empty. Native Google nickname and organization fields remain separately
+synced. Version 2 chunked `contacts_name_presentation` metadata preserves
+canonical name parts, suffix, nickname, organization name, override,
+annotation, and the projection; version 1 remains readable. A Google-side
+visible-name edit becomes the local Display Name override, while canonical
+name parts and annotation remain distinct. If a Google edit changes the
+parenthesized annotation, retain the local annotation, log the ambiguity, and
+restore the composed projection after import. A change to Google's separate
+suffix component remains ambiguous and must not overwrite the local suffix.
+Migration `000023_display_name_projection` updates stored display names and
+clears Google cursors so every existing linked contact is projected on its
+account's next sync.
