@@ -471,13 +471,15 @@ Google) or should instead respect the local delete and skip re-creating it.
     `person_relationships` directly if needed to confirm there isn't a
     second, redundant row.
 
-22. **Reserved custom-field protection.** Confirm `google_resource_name`
-    (legacy), `_google_updated_at`, and `contacts_local_id` never appear as
-    editable custom fields in the UI for a synced contact, and that editing
-    other custom fields locally survives a round-trip through Google
-    (Google doesn't understand arbitrary custom fields, so anything beyond
-    the mapped fields is expected to NOT sync - confirm this limitation is
-    acceptable/expected, not a bug).
+22. **Reserved metadata and custom-field round trip.** Confirm
+    `google_resource_name` (legacy), `_google_updated_at`, `contacts_local_id`,
+    `contacts_pronouns`, and the chunked `contacts_name_presentation` metadata
+    never appear as editable custom fields in the UI. User `custom_fields`
+    should sync through Google `userDefined` entries in both directions:
+    labels/keys remain verbatim, values are stringified on export and
+    type-sniffed on import. Verify a local-to-Google-to-local round trip and
+    account for documented type-sniffing limitations (for example, numeric
+    strings with leading zeroes can return as numbers).
 
 23. **Linked relationship rename and removal.** Link two contacts, rename one
     repeatedly, and sync while Google still contains its former name. Confirm

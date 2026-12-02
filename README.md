@@ -188,7 +188,8 @@ A `Person` has:
 - `id` (server-generated UUID), `first_name` and `last_name` (optional;
   either `first_name` or `organization.name` must be non-blank)
 - `middle_names` (optional ordered array of strings)
-- `suffix` (optional name suffix/context, synchronized with Google's `honorificSuffix`)
+- `suffix` (optional name suffix, e.g. `Jr.`; not a general annotation field,
+  synchronized with Google's `honorificSuffix`)
 - `display_name_override` and `annotation` (optional nullable strings, each
   at most 255 UTF-8 bytes). A non-blank override replaces the derived name for
   presentation without changing canonical names; the real suffix follows it.

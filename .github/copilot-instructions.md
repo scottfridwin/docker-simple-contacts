@@ -27,6 +27,14 @@ conflict.
 - Logs go to **stdout/stderr only** (JSON in prod, text in dev). Never write log
   files. Never log secrets.
 - All SQL uses **parameterized queries**.
+- **Canonical data integrity:** Store values in fields that accurately describe
+  their meaning; do not reuse a field merely because its presentation happens to
+  fit (an annotation is not a suffix). Keep canonical data separate from
+  presentation and provider-specific projections.
+- **Two-way sync consistency:** When changing sync mappings, test import and
+  export, including a local-to-provider-to-local round trip. Preserve values
+  across schema differences where possible; document and test unavoidable
+  lossy or ambiguous provider mappings.
 
 ## Layout
 
@@ -38,14 +46,15 @@ conflict.
 
 ## Key rules to preserve
 
-- Required Person fields: `first_name`, `last_name`. `display_name` is always
-  derived from name parts and is not settable. Optional fields: `nickname`,
-  `pronouns`, `birthdate` (ISO-8601 date string, YYYY-MM-DD), `emails` and
-  `phone_numbers` (arrays of labeled entries `{label, value}`, max 10 each),
-  `addresses` (array of structured entries `{label, street, city, region,
-  postal_code, country}`, max 10), `organization` (single `{name, title,
-  department}` object), `notes` (free-text string, max 4096 chars),
-  `is_favorite` (boolean, default false).
+- Required Person identity: either `first_name` or a non-blank
+  `organization.name`; `last_name` is optional. `display_name` is the
+  read-only effective presentation, not a canonical name field. Canonical
+  fields include ordered `middle_names`, `suffix`, `nickname`, `pronouns`,
+  `birthdate`, labeled `emails` and `phone_numbers` (max 10 each), structured
+  `addresses` (max 10), `organization`, `notes`, `custom_fields`,
+  `display_name_override`, and `annotation`. The two presentation fields are
+  independent nullable strings (max 255 UTF-8 bytes); an override does not
+  replace or mutate canonical name parts.
 - Relationships: `Person` to `Person` (or free-text name) links via exactly
   one of `parent`, `child`, `spouse`, `sibling`, `partner` (no custom types).
   One row per relationship, from the creating person's side; the reverse
@@ -67,7 +76,11 @@ conflict.
   `contactGroups.members.modify`, never `people.updateContact`'s
   `memberships` field. Removing a label never deletes the Google group.
 - Soft delete + 30-day purge. List defaults: page 25 / max 100, sort
-  `last_name, first_name asc`, filters `first_name`/`last_name`/`favorite`.
+  `last_name, first_name asc`; API filters include `first_name`, `last_name`,
+  `favorite`, and case-insensitive substring `search` across searchable
+  contact fields (names, emails, phones, addresses, organization, notes,
+  custom-field keys/values, and labels). Search results remain account-scoped
+  and include shared contacts. The main UI uses one broad search.
   Favorites are shown in an always-visible UI section (separate fetch with
   `favorite=true`), not by reordering the main list.
 - Config: `DB_PASSWORD_FILE` overrides `DB_PASSWORD`; fail startup if neither set.
@@ -78,7 +91,8 @@ conflict.
   (`provider_account_id`), never by provider name alone; `display_name` (the
   connected email) is for UI labeling only, not identity matching.
 - Google sync metadata keys (`google_resource_name` (legacy), `_google_updated_at`,
-  `contacts_local_id`, `contacts_pronouns`) are reserved system fields and
+  `contacts_local_id`, `contacts_pronouns`, and the
+  `contacts_name_presentation` prefix) are reserved system fields and
   should not be exposed as
   normal editable custom fields. Per-account remote record ids live in the
   `sync_record_links` table, not `Person.custom_fields`. `Person.custom_fields`
@@ -91,6 +105,14 @@ conflict.
   `userDefined` authoritatively from `custom_fields` plus the reserved
   `contacts_local_id` tag on every write (no longer merges with whatever was
   there before).
+- Google name presentation is provider-specific: when
+  `display_name_override` is present, its whitespace-separated parts are
+  projected into Google's name fields, while the actual suffix and annotation
+  are encoded in `honorificSuffix`. Reserved chunked
+  `contacts_name_presentation` metadata preserves canonical names. Do not
+  repurpose canonical name fields to imitate provider formatting; follow
+  [AGENTS.md](../AGENTS.md) for missing/invalid metadata and ambiguous remote
+  suffix-edit behavior.
 - Sync robustness: a single record failing to merge/export is logged and
   skipped, not treated as fatal for the whole pull/export - and the cursor
   returned reflects whatever progress was actually made, never a stale
