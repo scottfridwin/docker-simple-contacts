@@ -113,7 +113,9 @@ docs/design/            authoritative design documents
   delete and recreate to change its type. Google sync only stores a relation
   as a free-text name (no record link); import links to an existing contact
   only on an exact, unambiguous display-name match, otherwise the
-  relationship stays name-only.
+  relationship stays name-only. Owners and share recipients can manage
+  relationships on contacts they can access; a linked relationship is only
+  visible or editable when the caller can access both contacts.
 - **Custom fields**: any non-empty, printable key (case-sensitive, no format
   requirement) up to 64 chars; string/number/boolean values; max 64 fields;
   string ≤ 1024 chars. `null` is rejected — omit a field to remove it.
@@ -274,10 +276,11 @@ docs/design/            authoritative design documents
 - **Sharing**: an owner can share an individual Person with another account
   (looked up by exact email match; the recipient must have logged in at
   least once) via `person_shares`, granting that account view+edit access to
-  the same record (not a copy). Deletion, restore/hard-delete, relationship
-  management, and share management on that Person remain **owner-only** -
-  sharing only extends to `GET`/`PATCH` on the base Person. Shared contacts
-  are merged into the recipient's own list (`is_owner`/`owner_display_name`
+  the same record (not a copy). Deletion, restore/hard-delete, and share
+  management on that Person remain **owner-only**. Recipients can manage
+  relationships on shared contacts, but must have access to both contacts
+  for a linked relationship. Shared contacts are merged into the recipient's
+  own list (`is_owner`/`owner_display_name`
   on the API response drive a "Shared by X" badge) and are included in the
   recipient's own Google sync export, since `person.List`/`GetAccessible`
   include both owned and shared-with-me rows for the current account. A

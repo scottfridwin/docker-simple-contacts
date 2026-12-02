@@ -60,7 +60,9 @@ conflict.
   One row per relationship, from the creating person's side; the reverse
   (e.g. Child for a Parent link) is computed by inverting the type, never
   stored twice. No update endpoint - delete and recreate to change the type.
-  Managed via `GET/POST /persons/{id}/relationships` and
+  Owners and share recipients can manage relationships on contacts they can
+  access; linked relationships require access to both contacts. Managed via
+  `GET/POST /persons/{id}/relationships` and
   `DELETE /persons/{id}/relationships/{relationshipId}`.
 - Custom fields: any non-empty, printable key (case-sensitive, no format
   requirement) up to 64 chars; string/number/boolean values; max 64 fields;
@@ -166,8 +168,9 @@ conflict.
 - Sharing: an owner can share an individual Person with another account
   (exact email match; recipient must have logged in at least once) via
   `person_shares`, granting view+edit access to the same record. Delete,
-  restore/hard-delete, relationship management, and share management stay
-  owner-only. A recipient can remove their own access via
+  restore/hard-delete, and share management stay owner-only. Recipients can
+  manage relationships on shared contacts, but linked relationships require
+  access to both contacts. A recipient can remove their own access via
   `DELETE /persons/{id}/shares/mine`. Shared contacts merge into the
   recipient's list (`is_owner`/`owner_display_name` on the API response) and
   are included in the recipient's own Google sync export. Shares and

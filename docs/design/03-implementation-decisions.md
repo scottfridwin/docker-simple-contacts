@@ -461,14 +461,16 @@ relationships need to be supported, we can add more as the app evolves").
   relationship) is computed at read time by inverting the type - Parent/Child
   are a directional pair, Spouse/Sibling/Partner are self-inverse. This
   avoids ever storing two rows that could drift out of sync.
-- Contacts owned by different users may be linked when each contact is shared
-  with the other's owner. Sharing still grants view and edit access to the
-  contact itself. Only an owner can manage relationships on their contact;
-  either owner can remove the shared link. Revoking or leaving either share
-  hides the link on both sides; re-sharing makes the retained link visible
-  again. Creating a share queues the shared contact for sync; the runner fans
-  that job out to connected accounts belonging to its current share recipients.
-  Relationship changes queue sync for both linked contacts.
+- Any account may create, view, or delete relationships on a contact it can
+  access, including a contact shared with it. A linked relationship is visible
+  and manageable only when the account can access both contacts; the owners do
+  not need to share the contacts with each other if a recipient can access
+  both. Losing access to either contact hides the link for that account, while
+  retaining it so it can reappear if access is restored. Contact deletion and
+  share management remain owner-only. Creating a share queues the shared
+  contact for sync; the runner fans that job out to connected accounts
+  belonging to its current share recipients. Relationship changes queue sync
+  for the linked contacts.
   Revocation cannot recall data already copied outside the application.
 - Google stores a relationship as a name rather than a local contact ID.
   Import preserves cross-owner links and avoids re-adding a matching name.
@@ -531,12 +533,9 @@ Scoped down via clarifying questions before implementation:
 - **Access level**: view **and edit** the shared Person record itself
   (name, contact info, notes, custom fields) - edits are
   visible to the owner too, since it's the same underlying row, not a copy.
-  Deliberately **not** extended to: deleting/restoring/hard-deleting the
-  Person, managing its relationships, or managing its own shares (only the
-  owner can share, re-share, or revoke) - avoids a real bug class where
-  `person_relationships.owner_id` is stamped from whoever's currently acting,
-  which would silently hide a recipient-created relationship from the actual
-  owner.
+  Recipients can also manage relationships on contacts they can access; a
+  linked relationship requires access to both contacts. Deleting, restoring,
+  hard-deleting, and managing shares remain owner-only.
 - **Recipient lookup**: by exact (case-insensitive) email match against the
   `users` table - the recipient must already have logged in at least once
   via Authentik for a `users` row to exist. No invite-by-email-before-they-
@@ -551,20 +550,20 @@ Scoped down via clarifying questions before implementation:
 - **Storage**: new `person_shares` table (`person_id`, `shared_with_user_id`,
   unique per pair) - a grant, not a copy. `Repository.GetAccessible`/`List`/
   `Update` were extended to allow `owner_id = viewer OR EXISTS (... a
-  person_shares row for viewer)`; the existing strict, owner-only `GetByID`
-  is untouched and still used by relationship management, delete/restore/
-  hard-delete, and share management themselves, which is what keeps those
-  operations owner-only.
+  person_shares row for viewer)`. The strict, owner-only `GetByID` remains
+  used for delete/restore/hard-delete and share management. Relationship
+  access is checked against the caller's access to the source contact and,
+  for linked relationships, to both contacts; it is not restricted by the
+  relationship row's creating account.
 - **API surface**: `Person` responses gained `is_owner` (bool) and
   `owner_display_name` (set only when `is_owner` is false), so the UI can
   show a "Shared by X" indicator without a separate lookup. New endpoints:
   `GET/POST /persons/{id}/shares`, `DELETE /persons/{id}/shares/{shareId}`
   (all owner-only).
 - **UI**: shared contacts are merged into the main list (not a separate
-  section) with a small badge; the owner manages sharing from a "Sharing"
-  panel on the edit form (alongside Relationships), which - along with the
-  Relationships panel - is hidden entirely when viewing a contact you don't
-  own, since those operations 404 for a non-owner by design.
+  section) with a small badge. The recipient can edit the full contact,
+  including its relationships, but cannot delete it or manage its shares. The
+  "Sharing" panel remains owner-only.
 - **Not implemented**: notifications when a contact is first shared (the
   recipient sees it appear on the next list load).
 

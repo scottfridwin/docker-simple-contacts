@@ -457,12 +457,10 @@ export function PersonForm({
 
       <AddressListField values={addresses} onChange={setAddresses} maxItems={10} />
 
-      {initial && initial.is_owner !== false && (
-        <>
-          <RelationshipsEditor personId={initial.id} onNavigateToPerson={onNavigateToPerson} />
-          <SharesEditor personId={initial.id} />
-        </>
+      {initial && (
+        <RelationshipsEditor personId={initial.id} onNavigateToPerson={onNavigateToPerson} />
       )}
+      {initial && initial.is_owner !== false && <SharesEditor personId={initial.id} />}
 
       <fieldset className="organization-field">
         <legend>Organization</legend>

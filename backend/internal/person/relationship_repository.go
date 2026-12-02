@@ -20,7 +20,7 @@ import (
 var ErrRelationshipExists = errors.New("relationship already exists")
 
 // ErrRelatedPersonNotFound is returned when related_person_id does not
-// resolve to an owned Person or a mutually shared Person.
+// resolve to a Person accessible to the current account.
 var ErrRelatedPersonNotFound = errors.New("related person not found")
 
 // ErrTooManyRelationships is returned when a Person already has the maximum
@@ -31,11 +31,17 @@ var ErrTooManyRelationships = errors.New("this contact has reached the maximum n
 // a single Person's perspective, preventing unbounded growth.
 const MaxRelationshipsPerPerson = 50
 
-// p and rp are the source and target Person rows, respectively.
-const visibleRelationship = `(r.related_person_id IS NULL OR p.owner_id IS NOT DISTINCT FROM rp.owner_id OR (
-	EXISTS (SELECT 1 FROM person_shares WHERE person_id = p.id AND shared_with_user_id = rp.owner_id)
-	AND EXISTS (SELECT 1 FROM person_shares WHERE person_id = rp.id AND shared_with_user_id = p.owner_id)
-))`
+func personAccessibleTo(alias, viewer string) string {
+	return fmt.Sprintf(`(%[1]s.deleted_at IS NULL AND (%[1]s.owner_id = %[2]s OR EXISTS (
+		SELECT 1 FROM person_shares WHERE person_id = %[1]s.id AND shared_with_user_id = %[2]s
+	)))`, alias, viewer)
+}
+
+func relationshipVisibleTo(viewer string) string {
+	return fmt.Sprintf(`(r.related_person_id IS NULL OR %[1]s::uuid IS NULL OR (
+		%[2]s AND %[3]s
+	))`, viewer, personAccessibleTo("p", viewer), personAccessibleTo("rp", viewer))
+}
 
 // CreateRelationship stores a new relationship from personID's perspective.
 func (r *Repository) CreateRelationship(ctx context.Context, personID uuid.UUID, in RelationshipInput) (*RelationshipView, error) {
@@ -60,11 +66,7 @@ func (r *Repository) CreateRelationship(ctx context.Context, personID uuid.UUID,
 			SELECT target.display_name
 			FROM persons source JOIN persons target ON target.id = $2
 			WHERE source.id = $1 AND source.deleted_at IS NULL AND target.deleted_at IS NULL
-			  AND ($3::uuid IS NULL OR source.owner_id = $3)
-			  AND (source.owner_id IS NOT DISTINCT FROM target.owner_id OR (
-			    EXISTS (SELECT 1 FROM person_shares WHERE person_id = source.id AND shared_with_user_id = target.owner_id)
-			    AND EXISTS (SELECT 1 FROM person_shares WHERE person_id = target.id AND shared_with_user_id = source.owner_id)
-			  ))
+			  AND ($3::uuid IS NULL OR (`+personAccessibleTo("source", "$3")+` AND `+personAccessibleTo("target", "$3")+`))
 			FOR SHARE OF source, target`, personID, *in.RelatedPersonID, ownerArg).Scan(&name)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRelatedPersonNotFound
@@ -128,10 +130,12 @@ func (r *Repository) CreateRelationship(ctx context.Context, personID uuid.UUID,
 			return nil, fmt.Errorf("clearing relationship tombstones: %w", err)
 		}
 	}
+	changedPeople := []uuid.UUID{personID}
 	if in.RelatedPersonID != nil {
-		if err := enqueueRelationshipChanges(ctx, tx, []uuid.UUID{personID, *in.RelatedPersonID}); err != nil {
-			return nil, err
-		}
+		changedPeople = append(changedPeople, *in.RelatedPersonID)
+	}
+	if err := enqueueRelationshipChanges(ctx, tx, changedPeople); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("committing relationship creation: %w", err)
@@ -163,8 +167,8 @@ func (r *Repository) ListRelationships(ctx context.Context, personID uuid.UUID) 
 		FROM person_relationships r
 		JOIN persons p ON p.id = r.person_id
 		LEFT JOIN persons rp ON rp.id = r.related_person_id
-		WHERE r.person_id = $1 AND ($2::uuid IS NULL OR (p.owner_id = $2 AND r.owner_id = $2))
-		  AND ` + visibleRelationship + `
+		WHERE r.person_id = $1 AND ($2::uuid IS NULL OR ` + personAccessibleTo("p", "$2") + `)
+		  AND ` + relationshipVisibleTo("$2") + `
 
 		UNION ALL
 
@@ -174,8 +178,8 @@ func (r *Repository) ListRelationships(ctx context.Context, personID uuid.UUID) 
 		FROM person_relationships r
 		JOIN persons p ON p.id = r.person_id
 		JOIN persons rp ON rp.id = r.related_person_id
-		WHERE r.related_person_id = $1 AND ($2::uuid IS NULL OR rp.owner_id = $2)
-		  AND ` + visibleRelationship + `
+		WHERE r.related_person_id = $1 AND ($2::uuid IS NULL OR ` + personAccessibleTo("rp", "$2") + `)
+		  AND ` + relationshipVisibleTo("$2") + `
 
 		ORDER BY created_at ASC`
 
@@ -246,8 +250,8 @@ func (r *Repository) ListIncomingRelationships(ctx context.Context, personID uui
 		FROM person_relationships r
 		JOIN persons p ON p.id = r.person_id
 		JOIN persons rp ON rp.id = r.related_person_id
-		WHERE r.related_person_id = $1 AND ($2::uuid IS NULL OR rp.owner_id = $2)
-		  AND ` + visibleRelationship + `
+		WHERE r.related_person_id = $1 AND ($2::uuid IS NULL OR ` + personAccessibleTo("rp", "$2") + `)
+		  AND ` + relationshipVisibleTo("$2") + `
 		ORDER BY r.created_at ASC`
 
 	rows, err := r.pool.Query(ctx, q, personID, ownerArg)
@@ -286,9 +290,8 @@ func (r *Repository) ListIncomingRelationships(ctx context.Context, personID uui
 	return views, nil
 }
 
-// DeleteRelationship removes a relationship by id, scoped to the current
-// owner. personID must be either the row's person_id or related_person_id,
-// so a relationship can be deleted from either side's page.
+// DeleteRelationship removes a relationship by id when the current account
+// can access the contact and, for linked relationships, both endpoints.
 func (r *Repository) DeleteRelationship(ctx context.Context, personID, relationshipID uuid.UUID) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -303,19 +306,17 @@ func (r *Repository) DeleteRelationship(ctx context.Context, personID, relations
 		WHERE r.id = $1 AND (r.person_id = $2 OR r.related_person_id = $2) AND p.id = $2`
 	args := []any{relationshipID, personID}
 	if ownerID, ok := authn.UserID(ctx); ok {
-		q += ` AND p.owner_id = $3
-			AND (r.owner_id = $3 OR EXISTS (
-			  SELECT 1 FROM persons source JOIN persons target ON target.id = r.related_person_id
-			  WHERE source.id = r.person_id
-			    AND EXISTS (SELECT 1 FROM person_shares WHERE person_id = source.id AND shared_with_user_id = target.owner_id)
-			    AND EXISTS (SELECT 1 FROM person_shares WHERE person_id = target.id AND shared_with_user_id = source.owner_id)
-			))`
+		q += ` AND ` + personAccessibleTo("p", "$3") + `
+			AND EXISTS (
+				SELECT 1 FROM persons source
+				LEFT JOIN persons target ON target.id = r.related_person_id
+				WHERE source.id = r.person_id
+				  AND ` + personAccessibleTo("source", "$3") + `
+				  AND (target.id IS NULL OR ` + personAccessibleTo("target", "$3") + `)
+			)`
 		args = append(args, ownerID)
 	}
 	q += ` RETURNING r.person_id, r.related_person_id,
-		COALESCE((SELECT source.owner_id IS DISTINCT FROM target.owner_id
-			FROM persons source JOIN persons target ON target.id = r.related_person_id
-			WHERE source.id = r.person_id), false),
 		EXISTS (SELECT 1 FROM relationship_name_history h WHERE h.relationship_id = r.id),
 		r.type,
 		COALESCE((SELECT display_name FROM persons WHERE id = r.person_id), ''),
@@ -324,10 +325,10 @@ func (r *Repository) DeleteRelationship(ctx context.Context, personID, relations
 		ARRAY(SELECT name FROM relationship_name_history WHERE relationship_id = r.id AND person_id = r.related_person_id)`
 	var sourceID uuid.UUID
 	var targetID *uuid.UUID
-	var crossOwner, renamed bool
+	var renamed bool
 	var relType, sourceName, targetName string
 	var sourceNames, targetNames []string
-	err = tx.QueryRow(ctx, q, args...).Scan(&sourceID, &targetID, &crossOwner, &renamed,
+	err = tx.QueryRow(ctx, q, args...).Scan(&sourceID, &targetID, &renamed,
 		&relType, &sourceName, &targetName, &sourceNames, &targetNames)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
@@ -354,10 +355,12 @@ func (r *Repository) DeleteRelationship(ctx context.Context, personID, relations
 			}
 		}
 	}
-	if crossOwner || renamed {
-		if err := enqueueRelationshipChanges(ctx, tx, []uuid.UUID{sourceID, *targetID}); err != nil {
-			return err
-		}
+	changedPeople := []uuid.UUID{sourceID}
+	if targetID != nil {
+		changedPeople = append(changedPeople, *targetID)
+	}
+	if err := enqueueRelationshipChanges(ctx, tx, changedPeople); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("committing relationship deletion: %w", err)
@@ -416,7 +419,9 @@ func recordRelationshipRename(ctx context.Context, tx pgx.Tx, personID uuid.UUID
 		FROM person_relationships r
 		JOIN persons p ON p.id = r.person_id
 		JOIN persons rp ON rp.id = r.related_person_id
-		WHERE (r.person_id = $1 OR r.related_person_id = $1) AND ` + visibleRelationship
+		WHERE r.person_id = $1 OR r.related_person_id = $1`
+	// A rename affects every linked view, including links a share recipient
+	// created that this contact's owner cannot otherwise access.
 	rows, err := tx.Query(ctx, q, personID)
 	if err != nil {
 		return fmt.Errorf("loading contacts affected by rename: %w", err)
@@ -521,7 +526,7 @@ func (r *Repository) ReplaceRelationships(ctx context.Context, personID uuid.UUI
 				JOIN persons p ON p.id = r.person_id
 				JOIN persons rp ON rp.id = r.related_person_id
 				JOIN relationship_name_history h ON h.relationship_id = r.id
-				WHERE h.name = $6 AND ` + visibleRelationship + `
+				WHERE h.name = $6 AND ` + relationshipVisibleTo("$8") + `
 				  AND ((r.person_id = $2 AND r.type = $5 AND h.person_id = r.related_person_id)
 				    OR (r.related_person_id = $2 AND r.type = $7 AND h.person_id = r.person_id))
 			) AND NOT EXISTS (
@@ -529,7 +534,7 @@ func (r *Repository) ReplaceRelationships(ctx context.Context, personID uuid.UUI
 				WHERE t.person_id = $2 AND t.type = $5 AND t.name = $6
 			))
 			ON CONFLICT DO NOTHING`
-		if _, err := tx.Exec(ctx, q, ownerArg, personID, in.RelatedPersonID, in.RelatedPersonName, string(in.Type), in.ProviderName, string(in.Type.Inverse())); err != nil {
+		if _, err := tx.Exec(ctx, q, ownerArg, personID, in.RelatedPersonID, in.RelatedPersonName, string(in.Type), in.ProviderName, string(in.Type.Inverse()), ownerArg); err != nil {
 			return fmt.Errorf("inserting relationship: %w", err)
 		}
 	}

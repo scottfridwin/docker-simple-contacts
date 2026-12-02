@@ -272,10 +272,9 @@ func (s *Service) PurgeExpired(ctx context.Context, olderThan time.Duration) (in
 }
 
 // CreateRelationship validates and stores a relationship from personID's
-// perspective, first confirming personID itself exists (and is owned by the
-// caller).
+// perspective, first confirming personID is accessible to the caller.
 func (s *Service) CreateRelationship(ctx context.Context, personID uuid.UUID, in RelationshipInput) (*RelationshipView, ValidationErrors, error) {
-	if _, err := s.repo.GetByID(ctx, personID); err != nil {
+	if _, err := s.repo.GetAccessible(ctx, personID); err != nil {
 		return nil, nil, err
 	}
 	if errs := ValidateRelationshipInput(personID, in); errs.HasErrors() {
@@ -283,7 +282,7 @@ func (s *Service) CreateRelationship(ctx context.Context, personID uuid.UUID, in
 	}
 	view, err := s.repo.CreateRelationship(ctx, personID, in)
 	if errors.Is(err, ErrRelatedPersonNotFound) {
-		return nil, ValidationErrors{{Field: "related_person_id", Message: "related person not found or contacts are not mutually shared"}}, nil
+		return nil, ValidationErrors{{Field: "related_person_id", Message: "related person not found or not accessible to your account"}}, nil
 	}
 	if errors.Is(err, ErrRelationshipExists) {
 		return nil, ValidationErrors{{Field: "type", Message: "this relationship already exists"}}, nil
@@ -296,7 +295,7 @@ func (s *Service) CreateRelationship(ctx context.Context, personID uuid.UUID, in
 
 // ListRelationships returns every relationship involving personID.
 func (s *Service) ListRelationships(ctx context.Context, personID uuid.UUID) ([]RelationshipView, error) {
-	if _, err := s.repo.GetByID(ctx, personID); err != nil {
+	if _, err := s.repo.GetAccessible(ctx, personID); err != nil {
 		return nil, err
 	}
 	return s.repo.ListRelationships(ctx, personID)
@@ -319,7 +318,7 @@ func (s *Service) DeleteRelationship(ctx context.Context, personID, relationship
 // given set. Used by sync adapters to reconcile relationships pulled from an
 // external provider on each sync.
 func (s *Service) ReplaceRelationships(ctx context.Context, personID uuid.UUID, desired []RelationshipInput) error {
-	if _, err := s.repo.GetByID(ctx, personID); err != nil {
+	if _, err := s.repo.GetAccessible(ctx, personID); err != nil {
 		return err
 	}
 	return s.repo.ReplaceRelationships(ctx, personID, desired)
