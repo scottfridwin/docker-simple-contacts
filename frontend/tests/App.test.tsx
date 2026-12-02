@@ -86,6 +86,18 @@ describe('App sync integration', () => {
     expect(mocks.listSyncAccounts).not.toHaveBeenCalled();
   });
 
+  it('uses one search across contact fields instead of separate name filters', async () => {
+    render(<App />);
+
+    await userEvent.type(screen.getByRole('searchbox', { name: 'Search contacts' }), 'tag');
+
+    await waitFor(() => {
+      expect(mocks.listPersons.mock.calls.some(([params]) => params?.search === 'tag')).toBe(true);
+    });
+    expect(screen.queryByLabelText('filter first name')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('filter last name')).not.toBeInTheDocument();
+  });
+
   it('shows public app purpose content when authentication is required', async () => {
     const { ApiRequestError } = await import('../src/api');
     mocks.listPersons.mockRejectedValueOnce(

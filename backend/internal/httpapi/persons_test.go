@@ -975,6 +975,14 @@ func TestParseListParamsParsesFavoriteFilter(t *testing.T) {
 	}
 }
 
+func TestParseListParamsParsesSearch(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/persons?search=blue+house", nil)
+	params := parseListParams(req)
+	if params.Search != "blue house" {
+		t.Errorf("Search = %q, want %q", params.Search, "blue house")
+	}
+}
+
 func TestDecodeJSONRejectsTrailingPayload(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(`{"first_name":"A"}{"last_name":"B"}`))
 	if err := decodeJSON(httptest.NewRecorder(), req, &map[string]string{}); err == nil {

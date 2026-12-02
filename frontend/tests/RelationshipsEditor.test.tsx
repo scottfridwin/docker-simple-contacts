@@ -134,6 +134,13 @@ describe('RelationshipsEditor', () => {
     await userEvent.click(suggestion);
     await userEvent.click(screen.getByRole('button', { name: /add relationship/i }));
 
+    expect(mocks.listPersons).toHaveBeenCalledTimes(1);
+    expect(mocks.listPersons).toHaveBeenCalledWith({
+      search: 'Jane',
+      pageSize: 8,
+      sort: 'last_name',
+      order: 'asc',
+    });
     await waitFor(() => {
       expect(mocks.createRelationship).toHaveBeenCalledWith('me', {
         type: 'parent',

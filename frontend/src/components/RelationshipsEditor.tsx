@@ -24,22 +24,20 @@ const RELATION_LABELS: Record<RelationType, string> = {
 const SEARCH_DEBOUNCE_MS = 250;
 const MAX_SUGGESTIONS = 8;
 
-/** Looks up contacts matching query by first OR last name, merging and capping results client-side. */
+/** Looks up contacts matching query across their searchable fields. */
 async function searchContacts(query: string, excludePersonId: string): Promise<Person[]> {
   const trimmed = query.trim();
   if (!trimmed) return [];
-  const [byFirst, byLast] = await Promise.all([
-    listPersons({ firstName: trimmed, pageSize: MAX_SUGGESTIONS, sort: 'last_name', order: 'asc' }),
-    listPersons({ lastName: trimmed, pageSize: MAX_SUGGESTIONS, sort: 'last_name', order: 'asc' }),
-  ]);
-  const merged = new Map<string, Person>();
-  for (const p of [...byFirst.data, ...byLast.data]) {
-    if (p.id !== excludePersonId) merged.set(p.id, p);
-  }
-  return Array.from(merged.values()).slice(0, MAX_SUGGESTIONS);
+  const results = await listPersons({
+    search: trimmed,
+    pageSize: MAX_SUGGESTIONS,
+    sort: 'last_name',
+    order: 'asc',
+  });
+  return results.data.filter((person) => person.id !== excludePersonId);
 }
 
-/** A text input that suggests matching contacts (by first or last name) as the user types. */
+/** A text input that suggests matching contacts as the user types. */
 function ContactCombobox({
   personId,
   query,

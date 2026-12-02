@@ -933,6 +933,78 @@ func TestRepositorySharing(t *testing.T) {
 	}
 }
 
+func TestRepositorySearchIncludesSharedContactsAndNonNameFields(t *testing.T) {
+	pool := newTestPool(t)
+	repo := NewRepository(pool)
+	ctx := context.Background()
+	owner := createTestUser(t, ctx, pool, "search-owner-"+uuid.NewString())
+	recipientSubject := "search-recipient-" + uuid.NewString()
+	recipient := createTestUser(t, ctx, pool, recipientSubject)
+	stranger := createTestUser(t, ctx, pool, "search-stranger-"+uuid.NewString())
+	ownerCtx := authn.WithUserID(ctx, owner)
+	recipientCtx := authn.WithUserID(ctx, recipient)
+	strangerCtx := authn.WithUserID(ctx, stranger)
+	notes := "ContactSearchNotesMarker"
+
+	created, err := repo.Create(ownerCtx, &Person{
+		FirstName:   "Fiona",
+		LastName:    "Search",
+		DisplayName: "Fiona Search",
+		Emails:      []contactsync.LabeledValue{{Label: "work", Value: "unique-contact-search@example.test"}},
+		Notes:       &notes,
+		CustomFields: map[string]any{
+			"search_marker": "ContactSearchCustomMarker",
+		},
+		Labels: []string{"ContactSearchTagMarker_100%"},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM persons WHERE id = $1", created.ID) })
+
+	nearMatch, err := repo.Create(recipientCtx, &Person{
+		FirstName:    "Noisy",
+		LastName:     "Match",
+		DisplayName:  "Noisy Match",
+		CustomFields: map[string]any{},
+		Labels:       []string{"ContactSearchTagMarkerX100X"},
+	})
+	if err != nil {
+		t.Fatalf("create near-match: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM persons WHERE id = $1", nearMatch.ID) })
+
+	if _, err := repo.CreateShare(ownerCtx, created.ID, recipientSubject+"@example.com"); err != nil {
+		t.Fatalf("share: %v", err)
+	}
+
+	for _, term := range []string{
+		"fIoNa",
+		"contactsearchcustommarker",
+		"CONTACTSEARCHTAGMARKER_100%",
+		"contactsearchnotesmarker",
+		"UNIQUE-CONTACT-SEARCH@EXAMPLE.TEST",
+	} {
+		list, total, err := repo.List(recipientCtx, ListParams{Page: 1, PageSize: 10, Search: term})
+		if err != nil || total != 1 || len(list) != 1 || list[0].ID != created.ID || list[0].IsOwner {
+			t.Errorf("shared search %q: total=%d list=%+v err=%v", term, total, list, err)
+		}
+	}
+
+	list, total, err := repo.List(strangerCtx, ListParams{Page: 1, PageSize: 10, Search: "ContactSearchTagMarker"})
+	if err != nil {
+		t.Fatalf("stranger search: %v", err)
+	}
+	for _, p := range list {
+		if p.ID == created.ID {
+			t.Fatal("search exposed a shared contact to an unrelated account")
+		}
+	}
+	if total != 0 {
+		t.Fatalf("stranger search total = %d, want 0", total)
+	}
+}
+
 func TestRevokedShareLinkMigration(t *testing.T) {
 	pool := newTestPool(t)
 	ctx := context.Background()
