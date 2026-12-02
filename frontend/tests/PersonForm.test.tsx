@@ -211,7 +211,7 @@ describe('PersonForm', () => {
     expect(submitted.notes).toBe('Met at a conference.');
   });
 
-  it('shows a leave-share action for a non-owned contact and hides Relationships/Sharing', async () => {
+  it('shows relationships but not share management for a non-owned contact', async () => {
     const onLeaveShare = vi.fn();
     const person = makePerson({ is_owner: false, owner_display_name: 'Alice' });
 
@@ -225,7 +225,7 @@ describe('PersonForm', () => {
     );
 
     expect(screen.getByText(/shared by alice/i)).toBeInTheDocument();
-    expect(screen.queryByRole('group', { name: /relationships/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('group', { name: /relationships/i })).toBeInTheDocument();
     expect(screen.queryByRole('group', { name: /sharing/i })).not.toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', { name: /remove from my contacts/i }));

@@ -318,17 +318,18 @@ func TestScenario_CrossOwnerRelationshipSync(t *testing.T) {
 		sc       *scenario
 		id       uuid.UUID
 		remoteID string
-	}{{a, personA.ID, remoteA}, {b, personB.ID, remoteB}} {
+		want     int
+	}{{a, personA.ID, remoteA, 1}, {b, personB.ID, remoteB, 0}} {
 		if err := tc.sc.sync(contactsync.Job{PersonID: tc.id, Kind: contactsync.ChangeKindUpdated}); err != nil {
 			t.Fatal(err)
 		}
 		remote, ok := tc.sc.server.get(tc.remoteID)
-		if !ok || len(remote.Relations) != 0 {
-			t.Fatalf("remote relationships after revoke = %+v", remote.Relations)
+		if !ok || len(remote.Relations) != tc.want {
+			t.Fatalf("remote relationships after revoke = %+v, want %d", remote.Relations, tc.want)
 		}
 		views, err := tc.sc.people.ListRelationships(tc.sc.ctx, tc.id)
-		if err != nil || len(views) != 0 {
-			t.Fatalf("local relationships after revoke: %+v, %v", views, err)
+		if err != nil || len(views) != tc.want {
+			t.Fatalf("local relationships after revoke: %+v, %v; want %d", views, err, tc.want)
 		}
 	}
 	if _, errs, err := a.people.CreateShare(a.ctx, personA.ID, emailB); err != nil || errs.HasErrors() {
@@ -348,6 +349,50 @@ func TestScenario_CrossOwnerRelationshipSync(t *testing.T) {
 		remote, _ := tc.sc.server.get(tc.remoteID)
 		if len(remote.Relations) != 0 {
 			t.Fatalf("remote relationships after delete = %+v", remote.Relations)
+		}
+	}
+}
+
+func TestScenario_SharedRecipientRelationshipSync(t *testing.T) {
+	a, b, recipient := newScenario(t), newScenario(t), newScenario(t)
+	personA := a.createLocal("Alex", "Owner")
+	personB := b.createLocal("Blair", "Owner")
+	recipientID, _ := authn.UserID(recipient.ctx)
+	var emailRecipient string
+	if err := a.pool.QueryRow(context.Background(), `SELECT email FROM users WHERE id=$1`, recipientID).Scan(&emailRecipient); err != nil {
+		t.Fatal(err)
+	}
+	if _, errs, err := a.people.CreateShare(a.ctx, personA.ID, emailRecipient); err != nil || errs.HasErrors() {
+		t.Fatalf("share A with recipient: %v %v", errs, err)
+	}
+	if _, errs, err := b.people.CreateShare(b.ctx, personB.ID, emailRecipient); err != nil || errs.HasErrors() {
+		t.Fatalf("share B with recipient: %v %v", errs, err)
+	}
+
+	if err := recipient.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("initial recipient sync: %v", err)
+	}
+	relationship, errs, err := recipient.people.CreateRelationship(recipient.ctx, personA.ID, person.RelationshipInput{
+		Type: person.RelationSpouse, RelatedPersonID: &personB.ID,
+	})
+	if err != nil || errs.HasErrors() {
+		t.Fatalf("recipient creates relationship: %v %v", errs, err)
+	}
+	if relationship.RelatedPersonName != "Blair Owner" {
+		t.Fatalf("relationship related name = %q", relationship.RelatedPersonName)
+	}
+
+	for _, id := range []uuid.UUID{personA.ID, personB.ID} {
+		if err := recipient.sync(contactsync.Job{PersonID: id, Kind: contactsync.ChangeKindUpdated}); err != nil {
+			t.Fatalf("sync shared person %s: %v", id, err)
+		}
+		link, err := recipient.links.Get(recipient.ctx, recipient.account.ID, id)
+		if err != nil {
+			t.Fatalf("get recipient's link for %s: %v", id, err)
+		}
+		remote, ok := recipient.server.get(link.RemoteID)
+		if !ok || len(remote.Relations) != 1 || remote.Relations[0].Type != "spouse" {
+			t.Fatalf("recipient's Google relationship for %s = %+v", id, remote.Relations)
 		}
 	}
 }

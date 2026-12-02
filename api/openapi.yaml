@@ -215,6 +215,9 @@ paths:
         '204': { description: Permanently deleted }
         '404': { $ref: '#/components/responses/NotFound' }
   /persons/{id}/relationships:
+    description: |
+      Available to the owner or any account with access to this contact. For a
+      linked relationship, the caller must have access to both contacts.
     parameters:
       - name: id
         in: path
@@ -222,6 +225,7 @@ paths:
         schema: { type: string, format: uuid }
     get:
       summary: List a person's relationships (both directions)
+      description: Returns linked relationships only when the caller can access both contacts.
       operationId: listRelationships
       responses:
         '200':
@@ -239,6 +243,7 @@ paths:
           $ref: '#/components/responses/NotFound'
     post:
       summary: Create a relationship from this person's perspective
+      description: The caller must have access to this contact and, for linked relationships, the related contact.
       operationId: createRelationship
       requestBody:
         required: true
@@ -271,6 +276,7 @@ paths:
         schema: { type: string, format: uuid }
     delete:
       summary: Delete a relationship (from either side)
+      description: The caller must have access to the contact and, for linked relationships, both contacts.
       operationId: deleteRelationship
       responses:
         '204': { description: Deleted }

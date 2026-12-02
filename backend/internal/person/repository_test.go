@@ -233,7 +233,7 @@ func TestDeleteRenamedRelationshipIsAtomic(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(map[bool]string{false: "success", true: "tombstone failure"}[fail], func(t *testing.T) {
 			tx := &relationshipTxStub{
-				rows: []pgx.Row{scanStub{values: []any{id, &related, false, true, "spouse", "Alex", "Tom",
+				rows: []pgx.Row{scanStub{values: []any{id, &related, true, "spouse", "Alex", "Tom",
 					[]string{"Old Alex"}, []string{"Old Tom"}}}},
 				queryResults: []pgx.Rows{
 					&relationshipRowsStub{},

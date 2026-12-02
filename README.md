@@ -257,7 +257,9 @@ Sibling/Partner are symmetric). Manage relationships via `GET/POST
 type). Google sync only stores a relation as a free-text name with no link to
 a real record; on import we link to an existing contact only when its display
 name matches exactly and unambiguously, otherwise the relationship is kept as
-name-only so the information isn't lost.
+name-only so the information isn't lost. Owners and share recipients can
+manage relationships on contacts they can access; creating or viewing a link
+to another contact requires access to both contacts.
 
 **Delete behavior:** soft delete with recycle-bin semantics. Deleted records are
 excluded from reads and permanently purged after `PURGE_AFTER_DAYS` (default 30)
@@ -268,13 +270,15 @@ contact was deleted, sync recreates it under a new Google record ID.
 exact email match (the recipient must have logged in at least once). The
 recipient gets view and edit access to the same record (not a copy) - it
 appears merged into their own list with a "Shared by ..." badge, and is
-included in their own Google sync export. Deleting, restoring, managing
-relationships, and managing shares on that Person remain owner-only actions.
-A recipient can remove their own access at any time without the owner's
-involvement. Deleting a shared contact in a recipient's connected Google
-account also removes their share on the next sync, without
-deleting the owner's contact or Google copy. The recipient's sync links are
-removed; copies in any other connected Google accounts are not deleted.
+included in their own Google sync export. Deleting or restoring that contact
+and managing its shares remain owner-only actions.
+Recipients can manage relationships on shared contacts, but can link only to
+other contacts they can access. A recipient can remove their own access at any
+time without the owner's involvement. Deleting a shared contact in a
+recipient's connected Google account also removes their share on the next
+sync, without deleting the owner's contact or Google copy. The recipient's
+sync links are removed; copies in any other connected Google accounts are not
+deleted.
 A later import of one of those copies can create a separate contact.
 When the owner revokes a share, the recipient's sync links are removed without
 deleting the recipient's existing Google copies.
@@ -294,7 +298,8 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
   `error.details.person`; clients should reload/review it instead of
   overwriting the newer record.
 - Relationships: `GET/POST /persons/{id}/relationships`, `DELETE
-  /persons/{id}/relationships/{relationshipId}`
+  /persons/{id}/relationships/{relationshipId}` (available on owned or shared
+  contacts; linked relationships require access to both contacts)
 - Sharing: `GET/POST /persons/{id}/shares`, `DELETE /persons/{id}/shares/{shareId}`
   (owner-only), `DELETE /persons/{id}/shares/mine` (recipient self-removal)
 - Rate limiting: share creation and login are limited per client IP (20/minute

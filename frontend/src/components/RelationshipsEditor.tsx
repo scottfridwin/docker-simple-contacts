@@ -291,10 +291,7 @@ export function RelationshipsEditor({ personId, onNavigateToPerson }: Relationsh
           +
         </button>
       </div>
-      <p>
-        To link contacts owned by different accounts, each contact must be shared with the other
-        owner.
-      </p>
+      <p>To link another contact, you must have access to both contacts.</p>
     </fieldset>
   );
 }

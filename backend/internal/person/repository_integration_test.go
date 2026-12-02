@@ -441,14 +441,8 @@ func TestCrossOwnerRelationships(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := NewService(repo)
-	if _, _, err := svc.CreateRelationship(ctxB, a.ID, input); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("recipient cannot manage shared contact relationships: %v", err)
-	}
-	if _, err := svc.ListRelationships(ctxB, a.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("recipient cannot list shared contact relationships: %v", err)
-	}
-	rel, err := repo.CreateRelationship(ctxA, a.ID, input)
-	if err != nil || rel.RelatedPersonName != "B" {
+	rel, validation, err := svc.CreateRelationship(ctxB, a.ID, input)
+	if err != nil || validation.HasErrors() || rel.RelatedPersonName != "B" {
 		t.Fatalf("create relationship: %+v, %v", rel, err)
 	}
 	assertJobs := func(want int) {
@@ -491,13 +485,11 @@ func TestCrossOwnerRelationships(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertJobs(6)
-	for _, tc := range []struct {
-		ctx context.Context
-		id  uuid.UUID
-	}{{ctxA, a.ID}, {ctxB, b.ID}} {
-		if views, err := repo.ListRelationships(tc.ctx, tc.id); err != nil || len(views) != 0 {
-			t.Fatalf("relationship visible after revoke: %+v, %v", views, err)
-		}
+	if views, err := repo.ListRelationships(ctxA, a.ID); err != nil || len(views) != 1 {
+		t.Fatalf("owner should still see a relationship to a contact they can access: %+v, %v", views, err)
+	}
+	if views, err := repo.ListRelationships(ctxB, b.ID); err != nil || len(views) != 0 {
+		t.Fatalf("recipient still sees a relationship after losing access to its other contact: %+v, %v", views, err)
 	}
 	if _, err := repo.CreateShare(ctxA, a.ID, "cross-rel-b@example.com"); err != nil {
 		t.Fatal(err)
@@ -523,6 +515,102 @@ func TestCrossOwnerRelationships(t *testing.T) {
 	assertJobs(14)
 	if views, err := repo.ListRelationships(ctxA, a.ID); err != nil || len(views) != 0 {
 		t.Fatalf("relationship remains after reverse delete: %+v, %v", views, err)
+	}
+}
+
+func TestSharedRecipientCanManageRelationshipsBetweenAccessibleContacts(t *testing.T) {
+	pool := newTestPool(t)
+	repo := NewRepository(pool)
+	ctx := context.Background()
+	ownerA := createTestUser(t, ctx, pool, "shared-rel-owner-a")
+	ownerB := createTestUser(t, ctx, pool, "shared-rel-owner-b")
+	recipient := createTestUser(t, ctx, pool, "shared-rel-recipient")
+	stranger := createTestUser(t, ctx, pool, "shared-rel-stranger")
+	ctxA := authn.WithUserID(ctx, ownerA)
+	ctxB := authn.WithUserID(ctx, ownerB)
+	ctxRecipient := authn.WithUserID(ctx, recipient)
+	ctxStranger := authn.WithUserID(ctx, stranger)
+
+	a, err := repo.Create(ctxA, &Person{FirstName: "Shared", LastName: "A", DisplayName: "Shared A", CustomFields: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := repo.Create(ctxA, &Person{FirstName: "Private", LastName: "A", DisplayName: "Private A", CustomFields: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := repo.Create(ctxB, &Person{FirstName: "Shared", LastName: "B", DisplayName: "Shared B", CustomFields: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM persons WHERE id = ANY($1::uuid[])", []uuid.UUID{a.ID, private.ID, b.ID})
+	})
+
+	if _, err := repo.CreateShare(ctxA, a.ID, "shared-rel-recipient@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateShare(ctxB, b.ID, "shared-rel-recipient@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(repo)
+
+	// A shared recipient sees linked relationships only when both contacts
+	// are accessible to them.
+	if _, validation, err := svc.CreateRelationship(ctxA, a.ID, RelationshipInput{Type: RelationSpouse, RelatedPersonID: &private.ID}); err != nil || validation.HasErrors() {
+		t.Fatalf("create private relationship: %v, %v", validation, err)
+	}
+	views, err := svc.ListRelationships(ctxRecipient, a.ID)
+	if err != nil || len(views) != 0 {
+		t.Fatalf("recipient sees a relationship to an inaccessible contact: %+v, %v", views, err)
+	}
+
+	rel, validation, err := svc.CreateRelationship(ctxRecipient, a.ID, RelationshipInput{Type: RelationParent, RelatedPersonID: &b.ID})
+	if err != nil || validation.HasErrors() || rel.RelatedPersonName != "Shared B" {
+		t.Fatalf("recipient create relationship: %+v, %v, %v", rel, validation, err)
+	}
+	views, err = svc.ListRelationships(ctxRecipient, a.ID)
+	if err != nil || len(views) != 1 || views[0].ID != rel.ID || views[0].Type != RelationParent {
+		t.Fatalf("recipient's relationship view: %+v, %v", views, err)
+	}
+	views, err = svc.ListRelationships(ctxRecipient, b.ID)
+	if err != nil || len(views) != 1 || views[0].ID != rel.ID || views[0].Type != RelationChild {
+		t.Fatalf("recipient's reverse relationship view: %+v, %v", views, err)
+	}
+	if err := repo.SoftDelete(ctxB, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if views, err := svc.ListRelationships(ctxRecipient, a.ID); err != nil || len(views) != 0 {
+		t.Fatalf("recipient sees relationship to a deleted contact: %+v, %v", views, err)
+	}
+	if err := repo.Restore(ctxB, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if views, err := svc.ListRelationships(ctxRecipient, a.ID); err != nil || len(views) != 1 {
+		t.Fatalf("relationship not visible after restoring its target: %+v, %v", views, err)
+	}
+
+	// Neither owner nor an unrelated account can see a link to a contact
+	// outside their own access, and unrelated accounts cannot create or
+	// remove relationships on shared records.
+	views, err = svc.ListRelationships(ctxA, a.ID)
+	if err != nil || len(views) != 1 || views[0].RelatedPersonID == nil || *views[0].RelatedPersonID != private.ID {
+		t.Fatalf("owner's relationship view: %+v, %v", views, err)
+	}
+	if _, validation, err := svc.CreateRelationship(ctxStranger, a.ID, RelationshipInput{Type: RelationSibling, RelatedPersonID: &b.ID}); !errors.Is(err, ErrNotFound) || validation.HasErrors() {
+		t.Fatalf("stranger created a relationship: %v, %v", validation, err)
+	}
+	if err := svc.DeleteRelationship(ctxStranger, a.ID, rel.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stranger deleted a relationship: %v", err)
+	}
+	if err := svc.DeleteRelationship(ctxRecipient, b.ID, rel.ID); err != nil {
+		t.Fatalf("recipient delete from reverse side: %v", err)
+	}
+	if views, err := svc.ListRelationships(ctxRecipient, a.ID); err != nil || len(views) != 0 {
+		t.Fatalf("relationship remains after recipient deletes it: %+v, %v", views, err)
+	}
+	if err := repo.SoftDelete(ctxRecipient, a.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("recipient deleted a shared contact: %v", err)
 	}
 }
 
@@ -869,11 +957,10 @@ func TestRepositorySharing(t *testing.T) {
 		}
 	}
 
-	// Deletion, relationship management, and re-sharing remain owner-only
-	// even for the recipient - GetByID (the strict path those use) must
-	// reject the recipient.
+	// Contact deletion and share management remain owner-only. Relationship
+	// access instead follows the same ownership/share access as the contacts.
 	if _, err := repo.GetByID(recipientCtx, created.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("recipient strict GetByID = %v, want ErrNotFound (shared access must not extend to relationships/delete)", err)
+		t.Fatalf("recipient strict GetByID = %v, want ErrNotFound", err)
 	}
 	if _, err := repo.CreateShare(recipientCtx, created.ID, "share-stranger@example.com"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("recipient re-share via repository = %v, want ErrNotFound", err)
@@ -886,12 +973,16 @@ func TestRepositorySharing(t *testing.T) {
 	if _, _, err := svc.CreateShare(recipientCtx, created.ID, "share-stranger@example.com"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("recipient re-share via Service = %v, want ErrNotFound", err)
 	}
+	recipientRelationName := "Recipient relation"
+	if _, errs, err := svc.CreateRelationship(recipientCtx, created.ID, RelationshipInput{Type: RelationSibling, RelatedPersonName: &recipientRelationName}); err != nil || errs.HasErrors() {
+		t.Fatalf("recipient relationship: %v, %v", errs, err)
+	}
 	relatedName := "Owner relation"
 	if _, _, err := svc.CreateRelationship(ownerCtx, created.ID, RelationshipInput{Type: RelationSpouse, RelatedPersonName: &relatedName}); err != nil {
 		t.Fatalf("owner relationship: %v", err)
 	}
-	if err := svc.ReplaceRelationships(recipientCtx, created.ID, nil); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("recipient relationship replacement = %v, want ErrNotFound", err)
+	if err := svc.ReplaceRelationships(recipientCtx, created.ID, nil); err != nil {
+		t.Fatalf("recipient relationship replacement = %v", err)
 	}
 	relations, err := svc.ListRelationships(ownerCtx, created.ID)
 	if err != nil || len(relations) != 1 {
