@@ -1111,6 +1111,52 @@ func TestReconcileRelationshipsLinksUniqueNameMatch(t *testing.T) {
 	}
 }
 
+func TestReconcileRelationshipsDedupesRepeatedRemoteEntries(t *testing.T) {
+	personID := uuid.New()
+	janeID := uuid.New()
+	svc := &relPersonService{
+		stubPersonService: stubPersonService{t: t},
+		byName:            map[string][]person.Person{"Jane Doe": {{ID: janeID, DisplayName: "Jane Doe"}}},
+	}
+	adapter := &Adapter{people: svc, logger: slog.Default()}
+	fields := map[string]contactsync.FieldState{
+		"relations": {IsSet: true, Value: []contactsync.LabeledValue{
+			{Label: string(person.RelationSpouse), Value: "Jane Doe"},
+			{Label: string(person.RelationSpouse), Value: "Jane Doe"},
+			{Label: string(person.RelationSibling), Value: " Unknown "},
+			{Label: string(person.RelationSibling), Value: "Unknown"},
+			{Label: string(person.RelationParent), Value: "Unknown"},
+			{Label: string(person.RelationSibling), Value: "Another Name"},
+		}},
+	}
+
+	adapter.reconcileRelationships(context.Background(), personID, fields)
+
+	if len(svc.replacedInputs) != 4 {
+		t.Fatalf("replacedInputs = %+v, want 4 distinct type/name pairs", svc.replacedInputs)
+	}
+	if svc.replacedInputs[0].Type != person.RelationSpouse ||
+		svc.replacedInputs[0].RelatedPersonID == nil ||
+		*svc.replacedInputs[0].RelatedPersonID != janeID {
+		t.Errorf("first input = %+v, want one linked spouse relationship", svc.replacedInputs[0])
+	}
+	if svc.replacedInputs[1].Type != person.RelationSibling ||
+		svc.replacedInputs[1].RelatedPersonName == nil ||
+		*svc.replacedInputs[1].RelatedPersonName != "Unknown" {
+		t.Errorf("second input = %+v, want one trimmed name-only sibling", svc.replacedInputs[1])
+	}
+	if svc.replacedInputs[2].Type != person.RelationParent ||
+		svc.replacedInputs[2].RelatedPersonName == nil ||
+		*svc.replacedInputs[2].RelatedPersonName != "Unknown" {
+		t.Errorf("third input = %+v, want a distinct parent relationship", svc.replacedInputs[2])
+	}
+	if svc.replacedInputs[3].Type != person.RelationSibling ||
+		svc.replacedInputs[3].RelatedPersonName == nil ||
+		*svc.replacedInputs[3].RelatedPersonName != "Another Name" {
+		t.Errorf("fourth input = %+v, want a distinct name-only sibling", svc.replacedInputs[3])
+	}
+}
+
 func TestAttachRelationsForExport(t *testing.T) {
 	relatedID := uuid.New()
 	svc := &relPersonService{stubPersonService: stubPersonService{t: t}, relationships: []person.RelationshipView{
@@ -1124,6 +1170,32 @@ func TestAttachRelationsForExport(t *testing.T) {
 	got := fieldLabeledValues(record.Fields, "relations")
 	if len(got) != 1 || got[0].Label != string(person.RelationChild) || got[0].Value != "Kid Name" {
 		t.Fatalf("relations = %+v", got)
+	}
+}
+
+func TestAttachRelationsForExportDedupesNameOnlyDuplicates(t *testing.T) {
+	firstID, secondID := uuid.New(), uuid.New()
+	svc := &relPersonService{stubPersonService: stubPersonService{t: t}, relationships: []person.RelationshipView{
+		{Type: person.RelationSibling, RelatedPersonName: "Jane Doe"},
+		{Type: person.RelationSibling, RelatedPersonName: "Jane Doe"},
+		{Type: person.RelationParent, RelatedPersonName: "Jane Doe"},
+		{Type: person.RelationSpouse, RelatedPersonID: &firstID, RelatedPersonName: "Same Name"},
+		{Type: person.RelationSpouse, RelatedPersonID: &secondID, RelatedPersonName: "Same Name"},
+	}}
+	adapter := &Adapter{people: svc, logger: slog.Default()}
+
+	record := contactsync.Record{Fields: map[string]contactsync.FieldState{}}
+	record = adapter.attachRelationsForExport(context.Background(), uuid.New(), time.Now(), record)
+
+	got := fieldLabeledValues(record.Fields, "relations")
+	if len(got) != 4 {
+		t.Fatalf("relations = %+v, want 4 entries (dedupe identical name-only rows, keep distinct links)", got)
+	}
+	if got[0].Label != string(person.RelationSibling) || got[0].Value != "Jane Doe" ||
+		got[1].Label != string(person.RelationParent) || got[1].Value != "Jane Doe" ||
+		got[2].Label != string(person.RelationSpouse) || got[2].Value != "Same Name" ||
+		got[3].Label != string(person.RelationSpouse) || got[3].Value != "Same Name" {
+		t.Fatalf("relations = %+v, want deduped name-only entries and both distinct linked contacts", got)
 	}
 }
 

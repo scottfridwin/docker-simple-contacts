@@ -645,11 +645,22 @@ func (a *Adapter) attachRelationsForExport(ctx context.Context, personID uuid.UU
 		return record
 	}
 	relations := make([]contactsync.LabeledValue, 0, len(views))
+	seen := make(map[relationshipViewKey]struct{}, len(views))
 	for _, v := range views {
-		if v.RelatedPersonName == "" {
+		name := strings.TrimSpace(v.RelatedPersonName)
+		if !v.Type.Valid() || name == "" {
 			continue
 		}
-		relations = append(relations, contactsync.LabeledValue{Label: string(v.Type), Value: v.RelatedPersonName})
+		key := relationshipViewKey{relType: v.Type, name: name}
+		if v.RelatedPersonID != nil {
+			key.relatedID = *v.RelatedPersonID
+			key.hasRelatedID = true
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		relations = append(relations, contactsync.LabeledValue{Label: string(v.Type), Value: name})
 	}
 	record.Fields["relations"] = contactsync.FieldState{IsSet: true, Value: relations, UpdatedAt: updatedAt}
 	return record
@@ -819,6 +830,39 @@ func relationshipAlreadyExists(existing []person.RelationshipView, relType perso
 	return false
 }
 
+type relationshipValueKey struct {
+	relType person.RelationType
+	name    string
+}
+
+type relationshipViewKey struct {
+	relType      person.RelationType
+	name         string
+	relatedID    uuid.UUID
+	hasRelatedID bool
+}
+
+// dedupeRelationshipValues collapses identical provider entries. Google
+// exposes relationships as a type and name, without a stable relationship ID.
+func dedupeRelationshipValues(values []contactsync.LabeledValue) []contactsync.LabeledValue {
+	result := make([]contactsync.LabeledValue, 0, len(values))
+	seen := make(map[relationshipValueKey]struct{}, len(values))
+	for _, value := range values {
+		relType := person.RelationType(value.Label)
+		name := strings.TrimSpace(value.Value)
+		if !relType.Valid() || name == "" {
+			continue
+		}
+		key := relationshipValueKey{relType: relType, name: name}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, contactsync.LabeledValue{Label: string(relType), Value: name})
+	}
+	return result
+}
+
 // reconcileRelationships replaces personID's relationships with the ones
 // reported by the remote provider, resolving each provider-supplied name to
 // an existing local contact when there's exactly one exact display-name
@@ -827,7 +871,9 @@ func relationshipAlreadyExists(existing []person.RelationshipView, relType perso
 // person's side (see relationshipAlreadyExists) are skipped to avoid
 // duplicate rows.
 func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID, fields map[string]contactsync.FieldState) {
-	raw := fieldLabeledValues(fields, "relations")
+	// A repeated type/name in one Google payload is indistinguishable from a
+	// duplicate row. Deduping here also prevents later exports from amplifying it.
+	raw := dedupeRelationshipValues(fieldLabeledValues(fields, "relations"))
 	existing, err := a.people.ListRelationships(ctx, personID)
 	if err != nil {
 		a.logger.Warn("failed to load relationships for reconciliation", "person_id", personID, "error", err)
@@ -841,13 +887,7 @@ func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID
 	inputs := make([]person.RelationshipInput, 0, len(raw))
 	for _, rel := range raw {
 		relType := person.RelationType(rel.Label)
-		if !relType.Valid() {
-			continue
-		}
-		name := strings.TrimSpace(rel.Value)
-		if name == "" {
-			continue
-		}
+		name := rel.Value
 		alreadyLinked := false
 		for _, view := range existing {
 			if view.CrossOwner && view.Type == relType && view.RelatedPersonName == name {
