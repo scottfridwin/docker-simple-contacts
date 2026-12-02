@@ -549,7 +549,8 @@ func TestScenario_ImportPreservesGoogleRelationships(t *testing.T) {
 			for _, field := range written.UserDefined {
 				tags[field.Key] = field.Value
 			}
-			if tags[localIDUserDefinedKey] != personID.String() || tags["hobby"] != "math" {
+			metadata, present, valid := parseGoogleSyncMetadata(written.UserDefined)
+			if !present || !valid || metadata.LocalID != personID.String() || tags["hobby"] != "math" {
 				t.Fatalf("Google user-defined fields after tagging = %+v", written.UserDefined)
 			}
 			if _, err := sc.links.Get(sc.ctx, sc.account.ID, personID); err != nil {
@@ -787,14 +788,9 @@ func TestScenario_NewContactInGoogle(t *testing.T) {
 	if !ok {
 		t.Fatal("expected the Google contact to still exist")
 	}
-	found := false
-	for _, ud := range remote.UserDefined {
-		if ud.Key == localIDUserDefinedKey && ud.Value == imported.ID.String() {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("expected Google contact to be tagged back with contacts_local_id=%s, got %+v", imported.ID, remote.UserDefined)
+	metadata, present, valid := parseGoogleSyncMetadata(remote.UserDefined)
+	if !present || !valid || metadata.LocalID != imported.ID.String() {
+		t.Errorf("expected Google contact sync metadata to contain local ID %s, got %+v", imported.ID, remote.UserDefined)
 	}
 }
 
@@ -1247,8 +1243,7 @@ func TestScenario_ModifyInContacts(t *testing.T) {
 // userDefined entries under the exact same key (no snake_case requirement,
 // no prefix), and a field added/edited directly in Google - including one
 // Google itself never saw before - gets pulled back in with its type
-// sniffed from the raw text, without disturbing our own reserved
-// contacts_local_id tag.
+// sniffed from the raw text, without disturbing our combined sync metadata.
 func TestScenario_CustomFieldsSyncBothWays(t *testing.T) {
 	sc := newScenario(t)
 	local := sc.createLocal("Katherine", "Johnson")
@@ -1277,8 +1272,9 @@ func TestScenario_CustomFieldsSyncBothWays(t *testing.T) {
 	if remoteFields["Shoe Size"] != "10.5" || remoteFields["Is VIP"] != "true" || remoteFields["Note"] != "hello" {
 		t.Fatalf("expected custom fields exported verbatim as plain text, got %+v", remoteFields)
 	}
-	if _, ok := remoteFields[localIDUserDefinedKey]; !ok {
-		t.Fatalf("expected our reserved tag to still be present, got %+v", remoteFields)
+	metadata, present, valid := parseGoogleSyncMetadata(all[0].UserDefined)
+	if !present || !valid || metadata.LocalID == "" {
+		t.Fatalf("expected combined sync metadata with local ID, got %+v", remoteFields)
 	}
 
 	// Edit one field and add a brand new one directly in Google, with a
@@ -2147,7 +2143,7 @@ func TestMergeRemoteRecordRecreatesAfterTombstonedResourceNameConflict(t *testin
 // scan and the "sync immediately after connecting" background trigger could
 // both invoke Sync() for the same account before either finished and
 // persisted LastSyncedAt/SyncCursor. Two overlapping full pulls each treat
-// the other's not-yet-committed contacts_local_id tags as absent, and
+// the other's not-yet-committed local-ID metadata as absent, and
 // findUnlinkedMatch excludes a match already linked to this account, so the
 // second pass ended up creating a duplicate Person for nearly every
 // contact. Sync() must reject a second concurrent call for the same account

@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	localIDUserDefinedKey = "contacts_local_id"
+	localIDUserDefinedKey = person.LegacyGoogleLocalIDKey
 	// Google has no native pronouns field; both labels remain reserved for
 	// backward-compatible import, while new exports use the readable label.
 	pronounsUserDefinedKey         = person.ReservedGooglePronounsKey
@@ -421,14 +421,14 @@ func (a *Adapter) UpsertRecord(ctx context.Context, session contactsync.AuthSess
 		updateFields = strings.Replace(updateFields, ",relations", "", 1)
 	}
 	values.Set("updatePersonFields", updateFields)
-	updated, err := a.updateContact(ctx, session.AccessToken, record, current.ETag, values)
+	updated, err := a.updateContact(ctx, session.AccessToken, record, current, values)
 	if isETagConflict(err) {
 		// The contact changed on Google's side between our read of its etag
 		// above and this update - re-read the now-current etag and retry
 		// once instead of failing the whole sync run.
 		if refetched, refetchErr := a.getContact(ctx, session.AccessToken, record.ExternalID); refetchErr == nil {
 			current = refetched
-			updated, err = a.updateContact(ctx, session.AccessToken, record, current.ETag, values)
+			updated, err = a.updateContact(ctx, session.AccessToken, record, current, values)
 		}
 	}
 	if err != nil {
@@ -443,14 +443,131 @@ func (a *Adapter) UpsertRecord(ctx context.Context, session contactsync.AuthSess
 	return toProviderRecord(updated, resolver), nil
 }
 
-// updateContact sends one updateContact PATCH using the given etag.
-func (a *Adapter) updateContact(ctx context.Context, accessToken string, record contactsync.Record, etag string, values url.Values) (googlePerson, error) {
-	payload, err := toGooglePerson(record, etag)
+// contactUpdateMetadata preserves the writable contact source and etag required by people.updateContact.
+func contactUpdateMetadata(metadata googleMetadata) (googleMetadata, error) {
+	for _, source := range metadata.Sources {
+		if source.Type == "CONTACT" {
+			if source.ETag == "" {
+				return googleMetadata{}, errors.New("google contact metadata source omitted etag")
+			}
+			return googleMetadata{Sources: []googleSource{{
+				ID: source.ID, Type: source.Type, ETag: source.ETag,
+			}}}, nil
+		}
+	}
+	return googleMetadata{}, errors.New("google contact response omitted CONTACT metadata source")
+}
+
+func emptyIfNil[T any](values []T) []T {
+	if values == nil {
+		return []T{}
+	}
+	return values
+}
+
+func (a *Adapter) logContactUpdateFailure(payload googlePerson, values url.Values) {
+	if a.logger == nil {
+		return
+	}
+	nullFields := make([]string, 0)
+	if payload.Names == nil {
+		nullFields = append(nullFields, "names")
+	}
+	if payload.Nicknames == nil {
+		nullFields = append(nullFields, "nicknames")
+	}
+	if payload.EmailAddresses == nil {
+		nullFields = append(nullFields, "emailAddresses")
+	}
+	if payload.PhoneNumbers == nil {
+		nullFields = append(nullFields, "phoneNumbers")
+	}
+	if payload.Addresses == nil {
+		nullFields = append(nullFields, "addresses")
+	}
+	if payload.Organizations == nil {
+		nullFields = append(nullFields, "organizations")
+	}
+	if payload.Biographies == nil {
+		nullFields = append(nullFields, "biographies")
+	}
+	if payload.Birthdays == nil {
+		nullFields = append(nullFields, "birthdays")
+	}
+	if payload.Relations == nil {
+		nullFields = append(nullFields, "relations")
+	}
+	if payload.UserDefined == nil {
+		nullFields = append(nullFields, "userDefined")
+	}
+
+	emptyKeys, emptyValues, duplicateKeys, maxKeyBytes, maxValueBytes := 0, 0, 0, 0, 0
+	seenKeys := make(map[string]struct{}, len(payload.UserDefined))
+	for _, field := range payload.UserDefined {
+		if field.Key == "" {
+			emptyKeys++
+		}
+		if field.Value == "" {
+			emptyValues++
+		}
+		if _, exists := seenKeys[field.Key]; exists {
+			duplicateKeys++
+		}
+		seenKeys[field.Key] = struct{}{}
+		maxKeyBytes = max(maxKeyBytes, len(field.Key))
+		maxValueBytes = max(maxValueBytes, len(field.Value))
+	}
+	contactSourceCount, contactSourceIDPresent, contactSourceETagPresent := 0, false, false
+	for _, source := range payload.Metadata.Sources {
+		if source.Type != "CONTACT" {
+			continue
+		}
+		contactSourceCount++
+		contactSourceIDPresent = contactSourceIDPresent || source.ID != ""
+		contactSourceETagPresent = contactSourceETagPresent || source.ETag != ""
+	}
+
+	a.logger.Error("google contact update payload rejected",
+		"field_mask", values.Get("updatePersonFields"),
+		"null_repeated_fields", nullFields,
+		"names_count", len(payload.Names),
+		"biographies_count", len(payload.Biographies),
+		"birthdays_count", len(payload.Birthdays),
+		"contact_source_count", contactSourceCount,
+		"contact_source_id_present", contactSourceIDPresent,
+		"contact_source_etag_present", contactSourceETagPresent,
+		"user_defined_count", len(payload.UserDefined),
+		"user_defined_empty_keys", emptyKeys,
+		"user_defined_empty_values", emptyValues,
+		"user_defined_duplicate_keys", duplicateKeys,
+		"user_defined_max_key_bytes", maxKeyBytes,
+		"user_defined_max_value_bytes", maxValueBytes,
+	)
+}
+
+// updateContact sends one updateContact PATCH with the latest contact metadata.
+func (a *Adapter) updateContact(ctx context.Context, accessToken string, record contactsync.Record, current googlePerson, values url.Values) (googlePerson, error) {
+	payload, err := toGooglePerson(record, current.ETag)
 	if err != nil {
 		return googlePerson{}, err
 	}
+	payload.Metadata, err = contactUpdateMetadata(current.Metadata)
+	if err != nil {
+		return googlePerson{}, err
+	}
+	payload.Names = emptyIfNil(payload.Names)
+	payload.Nicknames = emptyIfNil(payload.Nicknames)
+	payload.EmailAddresses = emptyIfNil(payload.EmailAddresses)
+	payload.PhoneNumbers = emptyIfNil(payload.PhoneNumbers)
+	payload.Addresses = emptyIfNil(payload.Addresses)
+	payload.Organizations = emptyIfNil(payload.Organizations)
+	payload.Biographies = emptyIfNil(payload.Biographies)
+	payload.Birthdays = emptyIfNil(payload.Birthdays)
+	payload.Relations = emptyIfNil(payload.Relations)
+	payload.UserDefined = emptyIfNil(payload.UserDefined)
 	var updated googlePerson
 	if err := a.patchJSON(ctx, accessToken, "/"+record.ExternalID+":updateContact?"+values.Encode(), payload, &updated); err != nil {
+		a.logContactUpdateFailure(payload, values)
 		return googlePerson{}, err
 	}
 	return updated, nil
@@ -465,14 +582,32 @@ func (a *Adapter) tagImportedContact(ctx context.Context, session contactsync.Au
 	if err != nil {
 		return fmt.Errorf("fetching google contact for import tag: %w", err)
 	}
+	metadata, err := syncMetadataForImportedContact(
+		current.UserDefined, personID.String(), selectName(current.Names).GivenName,
+	)
+	if err != nil {
+		return err
+	}
 	fields := make([]googleUserDefined, 0, len(current.UserDefined)+1)
 	for _, field := range current.UserDefined {
-		if field.Key != localIDUserDefinedKey {
-			fields = append(fields, field)
+		key := strings.TrimSpace(field.Key)
+		switch key {
+		case localIDUserDefinedKey, syncMetadataUserDefinedKey,
+			realEmptyFieldsUserDefinedKey, realExportedDisplayNameUserDefinedKey:
+			continue
 		}
+		if strings.HasPrefix(key, realNameUserDefinedPrefix) &&
+			!strings.HasPrefix(key, realMiddleNamesUserDefinedKey) && field.Value == "" {
+			continue
+		}
+		fields = append(fields, field)
 	}
-	fields = append(fields, googleUserDefined{Key: localIDUserDefinedKey, Value: personID.String()})
-	payload := googlePerson{ETag: current.ETag, UserDefined: fields}
+	fields = append(fields, metadata)
+	contactMetadata, err := contactUpdateMetadata(current.Metadata)
+	if err != nil {
+		return err
+	}
+	payload := googlePerson{ETag: current.ETag, Metadata: contactMetadata, UserDefined: fields}
 	var updated googlePerson
 	if err := a.patchJSON(ctx, session.AccessToken, "/"+remoteID+":updateContact?updatePersonFields=userDefined", payload, &updated); err != nil {
 		return fmt.Errorf("tagging imported google contact: %w", err)
@@ -505,7 +640,7 @@ func (a *Adapter) Sync(ctx context.Context, account contactsync.Account, job con
 	// and the "sync immediately after connecting" background trigger can
 	// both try to run this same account concurrently before either one
 	// finishes and persists LastSyncedAt/SyncCursor. Two overlapping full
-	// pulls each see the other's not-yet-committed local_id tags as absent,
+	// pulls each see the other's not-yet-committed local-ID metadata as absent,
 	// so findUnlinkedMatch (which excludes a match already linked to this
 	// account) falls through to creating a second Person for almost every
 	// contact - reject the second call outright instead.
@@ -593,7 +728,7 @@ func (a *Adapter) remoteIDFor(ctx context.Context, accountID, personID uuid.UUID
 // personIDForRemote returns the person already linked to a remote record on
 // this specific sync account, if any. This catches a remote record that's
 // already linked in our own link table (typically via an earlier exact-name
-// match) even when its own contacts_local_id tag is stale or missing -
+// match) even when its own local-ID metadata is stale or missing -
 // without this check, such a record would otherwise look "unlinked" and get
 // recreated as a duplicate Person on every sync.
 func (a *Adapter) personIDForRemote(ctx context.Context, accountID uuid.UUID, remoteID string) (uuid.UUID, bool) {
@@ -1162,11 +1297,11 @@ func (a *Adapter) remoteContactDeleted(ctx context.Context, session contactsync.
 }
 
 // findUnlinkedMatch looks for exactly one existing local Person with the
-// same first+last name as a Google contact that has no contacts_local_id
-// tag, so a contact that already exists on both sides before this account
+// same first+last name as a Google contact that has no local ID in its sync
+// metadata, so a contact that already exists on both sides before this account
 // was ever connected gets linked instead of duplicated. Only persons not
 // already linked to this account are considered, since a linked person's
-// Google copy would already carry its local_id tag. An ambiguous (more than
+// Google copy would already carry its local ID in sync metadata. An ambiguous (more than
 // one) or absent match returns false, leaving the caller to create a new
 // Person as before.
 func (a *Adapter) findUnlinkedMatch(ctx context.Context, accountID uuid.UUID, remoteModel person.CreateInput) (*person.Person, bool) {
@@ -1201,10 +1336,10 @@ func (a *Adapter) findUnlinkedMatch(ctx context.Context, accountID uuid.UUID, re
 
 func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, session contactsync.AuthSession, remote contactsync.ProviderRecord, pending *[]pendingRelationship) error {
 	remoteModel, localID := remoteToLocal(remote)
-	a.logger.Info("google sync mergeRemoteRecord", "account_id", accountID, "external_id", remote.Record.ExternalID, "has_local_id_tag", localID != nil, "tombstone", remote.Record.Tombstone.Deleted)
+	a.logger.Info("google sync mergeRemoteRecord", "account_id", accountID, "external_id", remote.Record.ExternalID, "has_local_id_metadata", localID != nil, "tombstone", remote.Record.Tombstone.Deleted)
 
 	// Our own link table is authoritative over the remote record's own
-	// contacts_local_id tag: that tag can go stale (e.g. pointing at a
+	// local-ID metadata: it can go stale (e.g. pointing at a
 	// Person that was later deleted, or never corrected after this record
 	// was linked by name instead of by tag) even though this exact remote
 	// record is already linked here. Trusting the tag in that case
@@ -1294,7 +1429,7 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 		return nil
 	}
 
-	a.logger.Info("google sync mergeRemoteRecord: matched existing local person by contacts_local_id tag", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", local.ID)
+	a.logger.Info("google sync mergeRemoteRecord: matched existing local person by sync metadata local ID", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", local.ID)
 	return a.reconcileExisting(ctx, accountID, session, local, remoteModel, remote, pending)
 }
 
@@ -1304,8 +1439,8 @@ func sharedWithViewer(ctx context.Context, local *person.Person) bool {
 }
 
 // reconcileExisting reconciles a remote record against a Person already
-// known to exist locally, whether found via its contacts_local_id tag or
-// (for a contact never linked before) an exact first+last name match.
+// known to exist locally, whether found via sync metadata or (for a contact
+// never linked before) an exact first+last name match.
 func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, session contactsync.AuthSession, local *person.Person, remoteModel person.CreateInput, remote contactsync.ProviderRecord, pending *[]pendingRelationship) error {
 	if sharedWithViewer(ctx, local) && remote.Record.Tombstone.Deleted {
 		if err := a.people.LeaveShare(ctx, local.ID); err != nil {
@@ -1982,26 +2117,28 @@ type googlePhoto struct {
 }
 
 type googleMetadata struct {
-	Deleted bool           `json:"deleted"`
-	Sources []googleSource `json:"sources"`
+	Deleted bool           `json:"deleted,omitempty"`
+	Sources []googleSource `json:"sources,omitempty"`
 }
 
 type googleSource struct {
-	UpdateTime string `json:"updateTime"`
+	UpdateTime string `json:"updateTime,omitempty"`
 	ID         string `json:"id,omitempty"`
 	Type       string `json:"type,omitempty"`
 	ETag       string `json:"etag,omitempty"`
 }
 
+type googleNameMetadata struct {
+	Primary bool `json:"primary"`
+}
+
 type googleName struct {
-	DisplayName     string `json:"displayName"`
-	GivenName       string `json:"givenName"`
-	MiddleName      string `json:"middleName"`
-	FamilyName      string `json:"familyName"`
-	HonorificSuffix string `json:"honorificSuffix"`
-	Metadata        struct {
-		Primary bool `json:"primary"`
-	} `json:"metadata"`
+	DisplayName     string              `json:"displayName,omitempty"`
+	GivenName       string              `json:"givenName"`
+	MiddleName      string              `json:"middleName"`
+	FamilyName      string              `json:"familyName"`
+	HonorificSuffix string              `json:"honorificSuffix"`
+	Metadata        *googleNameMetadata `json:"metadata,omitempty"`
 }
 
 type googlePhoneNumber struct {
@@ -2272,14 +2409,26 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 	fields[remoteUpdatedFieldKey] = contactsync.FieldState{IsSet: true, Value: updatedAt.Format(time.RFC3339Nano), UpdatedAt: updatedAt}
 	customFields := map[string]any{}
 	applyNamePresentation(in, name, fields, updatedAt)
+	syncMetadata, syncMetadataPresent, syncMetadataValid := parseGoogleSyncMetadata(in.UserDefined)
 	localIDSeen := false
-	localIDAmbiguous := false
+	localIDAmbiguous := syncMetadataPresent && !syncMetadataValid
+	if syncMetadataPresent && syncMetadataValid && syncMetadata.LocalID != "" {
+		localIDSeen = true
+		fields["local_id"] = contactsync.FieldState{IsSet: true, Value: syncMetadata.LocalID, UpdatedAt: updatedAt}
+	}
 	pronouns, hasNewPronouns, legacyPronouns := "", false, ""
 	for _, item := range in.UserDefined {
 		if isNamePresentationKey(item.Key) {
 			continue
 		}
+		if strings.TrimSpace(item.Key) == syncMetadataUserDefinedKey {
+			continue
+		}
 		if item.Key == localIDUserDefinedKey {
+			if syncMetadataPresent {
+				localIDAmbiguous = true
+				continue
+			}
 			// Google enforces no uniqueness on userDefined labels - a second
 			// custom field also labeled "contacts_local_id" (e.g. hand-added
 			// via the Google Contacts UI) is possible. Picking either one
@@ -2398,6 +2547,9 @@ func toGooglePerson(record contactsync.Record, etag string) (googlePerson, error
 		if isNamePresentationKey(key) {
 			return googlePerson{}, fmt.Errorf("custom field %q conflicts with reserved Google name fields", key)
 		}
+		if key == syncMetadataUserDefinedKey {
+			return googlePerson{}, fmt.Errorf("custom field %q conflicts with reserved Google sync metadata", key)
+		}
 		if key == pronounsUserDefinedKey || key == legacyPronounsUserDefinedKey {
 			return googlePerson{}, fmt.Errorf("custom field %q conflicts with reserved Google pronouns field", key)
 		}
@@ -2409,10 +2561,6 @@ func toGooglePerson(record contactsync.Record, etag string) (googlePerson, error
 		}
 	}
 	sort.Slice(userDefined, func(i, j int) bool { return userDefined[i].Key < userDefined[j].Key })
-	localID := fieldString(record.Fields, "local_id")
-	if localID != "" {
-		userDefined = append(userDefined, googleUserDefined{Key: localIDUserDefinedKey, Value: localID})
-	}
 	if pronouns := fieldString(record.Fields, "pronouns"); pronouns != "" {
 		userDefined = append(userDefined, googleUserDefined{Key: pronounsUserDefinedKey, Value: pronouns})
 	}
@@ -2476,7 +2624,7 @@ func toGoogleBirthday(birthdate *string) []googleBirthday {
 
 func selectName(names []googleName) googleName {
 	for _, name := range names {
-		if name.Metadata.Primary {
+		if name.Metadata != nil && name.Metadata.Primary {
 			return name
 		}
 	}
@@ -2628,6 +2776,13 @@ func (a *Adapter) do(req *http.Request, out any) error {
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if a.logger != nil {
+				a.logger.Error("google api request failed",
+					"method", req.Method,
+					"operation", googleAPIOperation(req.Method, req.URL.Path),
+					"status", resp.StatusCode,
+				)
+			}
 			return &apiError{Status: resp.StatusCode, Body: strings.TrimSpace(string(body))}
 		}
 		if out == nil || len(body) == 0 {
@@ -2637,6 +2792,33 @@ func (a *Adapter) do(req *http.Request, out any) error {
 			return fmt.Errorf("decoding google api response: %w", err)
 		}
 		return nil
+	}
+}
+
+func googleAPIOperation(method, path string) string {
+	switch {
+	case method == http.MethodGet && strings.HasSuffix(path, "/people/me/connections"):
+		return "people.connections.list"
+	case method == http.MethodGet && strings.HasSuffix(path, "/contactGroups"):
+		return "contactGroups.list"
+	case method == http.MethodPost && strings.HasSuffix(path, "/people:createContact"):
+		return "people.createContact"
+	case method == http.MethodPost && strings.HasSuffix(path, "/contactGroups"):
+		return "contactGroups.create"
+	case method == http.MethodPost && strings.HasSuffix(path, "/members:modify"):
+		return "contactGroups.members.modify"
+	case method == http.MethodGet && strings.Contains(path, "/people/"):
+		return "people.get"
+	case method == http.MethodPatch && strings.HasSuffix(path, ":updateContact"):
+		return "people.updateContact"
+	case method == http.MethodPatch && strings.HasSuffix(path, ":updateContactPhoto"):
+		return "people.updateContactPhoto"
+	case method == http.MethodDelete && strings.HasSuffix(path, ":deleteContact"):
+		return "people.deleteContact"
+	case method == http.MethodDelete && strings.HasSuffix(path, ":deleteContactPhoto"):
+		return "people.deleteContactPhoto"
+	default:
+		return "unknown"
 	}
 }
 

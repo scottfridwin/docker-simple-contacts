@@ -365,7 +365,8 @@ preserve expected behavior.
   `Person.custom_fields`:
 	- `google_resource_name`
 	- `_google_updated_at`
-	- `contacts_local_id`
+	- `contacts_sync_metadata` (combined local id and opaque name-sync state)
+	- legacy `contacts_local_id`
 	- `real_*` name presentation fields
 	- `Pronouns`
 	- legacy `contacts_pronouns` and `contacts_name_presentation*` fields
@@ -1084,12 +1085,15 @@ Google Contacts receives the full `display_name` in its writable
 `givenName` component, with `middleName`, `familyName`, and `honorificSuffix`
 empty. Canonical first/last names, ordered middle names as readable JSON
 arrays (numbered fields only when needed to keep each value within 1024
-characters), suffix, display-name override, annotation, and the exported-name
-baseline are written as readable `real_*` `userDefined` fields. Native Google nickname and
-organization fields remain separately synced, and pronouns use the readable
-`Pronouns` label. Legacy chunked `contacts_name_presentation` versions 1 and 2
-and the `contacts_pronouns` field remain readable; a normal write replaces
-them with the readable fields. A Google-side visible-name edit becomes the
+characters), suffix, display-name override, and annotation are written as
+readable `real_*` `userDefined` fields. A single `contacts_sync_metadata`
+JSON field carries the local Person id, exported-name baseline, and list of
+intentionally empty name fields; the legacy `contacts_local_id` field remains
+readable during transition. Native Google nickname and organization fields
+remain separately synced, and pronouns use the readable `Pronouns` label.
+Legacy chunked `contacts_name_presentation` versions 1 and 2 and the
+`contacts_pronouns` field remain readable; a normal write replaces them with
+the current fields. A Google-side visible-name edit becomes the
 local Display Name override, while canonical name parts and annotation remain
 distinct. If a Google edit changes the parenthesized annotation, retain the
 local annotation, log the ambiguity, and restore the composed projection after

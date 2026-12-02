@@ -258,8 +258,8 @@ func (s *Service) HardDelete(ctx context.Context, id uuid.UUID) error {
 // PurgeExpired removes soft-deleted records older than the retention window.
 // Each purged record is notified the same as an explicit HardDelete, so the
 // corresponding remote contact (if any) is deleted on every synced account
-// too - otherwise a purged contact's stale contacts_local_id tag would make
-// it look "missing locally" on the next pull and get silently recreated.
+// too - otherwise a purged contact's stale local-ID metadata would make it
+// look "missing locally" on the next pull and get silently recreated.
 func (s *Service) PurgeExpired(ctx context.Context, olderThan time.Duration) (int64, error) {
 	purged, err := s.repo.PurgeExpired(ctx, olderThan)
 	if err != nil {

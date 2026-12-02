@@ -213,7 +213,8 @@ A `Person` has:
 - `organization` (optional single object: `{name, title, department}`)
 - `notes` (optional free-text string, max 4096 chars)
 - `custom_fields` (JSONB map). New keys beginning with
-  `contacts_name_presentation` or `real_`, plus the exact keys `Pronouns` and
+  `contacts_name_presentation` or `real_`, plus the exact keys
+  `contacts_sync_metadata`, `contacts_local_id`, `Pronouns`, and
   `contacts_pronouns`, are reserved for Google sync system fields; existing
   colliding local keys are preserved but cannot be exported.
 - `labels` (optional array of freeform tag strings, max 25, 64 chars each -
@@ -364,8 +365,10 @@ Google's native nickname and organization fields remain separately synced.
 Readable `real_*` user-defined fields preserve canonical first/last names,
 ordered middle names as JSON arrays (numbered fields only when needed to keep
 each value within 1024 characters), suffix, display-name override, annotation,
-and the exported-name baseline. Nickname and organization remain
-in Google's native fields; pronouns use the `Pronouns` label. Legacy chunked
+and other human-readable name data. A single `contacts_sync_metadata` JSON
+field carries `version`, `local_id`, `exported_display_name`, and `empty_fields`.
+Nickname and organization remain in Google's native fields; pronouns use the
+`Pronouns` label. Legacy chunked
 `contacts_name_presentation` versions 1 and 2 and `contacts_pronouns` entries
 remain readable and are replaced on the next write. Google-side visible-name
 edits update the local Display Name override while retaining canonical names

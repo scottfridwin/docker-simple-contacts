@@ -233,7 +233,12 @@ func (s *fakeGoogleServer) storeLocked(p *googlePerson, updatedAt time.Time) str
 		p.ResourceName = fmt.Sprintf("people/c%d", s.nextID)
 	}
 	p.ETag = fmt.Sprintf("etag-%d", s.version)
-	p.Metadata.Sources = []googleSource{{UpdateTime: updatedAt.UTC().Format(time.RFC3339Nano)}}
+	p.Metadata.Sources = []googleSource{{
+		ID:         p.ResourceName,
+		Type:       "CONTACT",
+		ETag:       p.ETag,
+		UpdateTime: updatedAt.UTC().Format(time.RFC3339Nano),
+	}}
 	s.contacts[p.ResourceName] = p
 	s.versions[p.ResourceName] = s.version
 	return p.ResourceName

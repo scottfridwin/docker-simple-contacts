@@ -93,7 +93,8 @@ conflict.
   (`provider_account_id`), never by provider name alone; `display_name` (the
   connected email) is for UI labeling only, not identity matching.
 - Google sync metadata keys (`google_resource_name` (legacy), `_google_updated_at`,
-  `contacts_local_id`, `Pronouns`, legacy `contacts_pronouns`, the `real_`
+  `contacts_sync_metadata`, legacy `contacts_local_id`, `Pronouns`, legacy
+  `contacts_pronouns`, the `real_`
   name-field prefix, and the legacy `contacts_name_presentation` prefix) are
   reserved system fields and
   should not be exposed as
@@ -105,15 +106,18 @@ conflict.
   import. There is no origin distinction - a field added directly in Google
   Contacts is treated the same as one added locally, and propagates to every
   other Google account the Person is linked to. `toGooglePerson` rebuilds
-  `userDefined` authoritatively from `custom_fields` plus the reserved
-  `contacts_local_id` tag on every write (no longer merges with whatever was
-  there before).
+  `userDefined` authoritatively from `custom_fields`, readable name fields,
+  and one `contacts_sync_metadata` entry on every write (no longer merges
+  with whatever was there before). Its versioned JSON contains `version`,
+  `local_id`, `exported_display_name`, and `empty_fields`.
 - Google name presentation is provider-specific: export `display_name` in
   Google's writable `givenName` component and leave `middleName`, `familyName`,
   and `honorificSuffix` empty. Canonical first/last names, ordered middle names
   as readable JSON arrays (numbered fields only when needed to keep values
-  within 1024 characters), suffix, override, annotation, and exported-name
-  baseline use readable `real_*` user-defined fields; pronouns use `Pronouns`. Continue
+  within 1024 characters), suffix, override, and annotation use readable
+  `real_*` user-defined fields. The exported-name baseline and intentionally
+  empty values share the `contacts_sync_metadata` entry with the local Person
+  ID; pronouns use `Pronouns`. Continue
   reading legacy chunked `contacts_name_presentation*` and
   `contacts_pronouns` fields. Do not repurpose canonical name fields to imitate
   provider formatting; follow [AGENTS.md](../AGENTS.md) for Google-side edits
@@ -146,7 +150,8 @@ conflict.
   value from the start of the run. `Repository.UpdateSyncState` persists
   only sync-owned fields (tokens/cursor/status/last-synced/error);
   `Adapter` uses it exclusively now instead of the full `Update`.
-- Google sync matching/merge: a Google contact with no `contacts_local_id` tag
+- Google sync matching/merge: a Google contact with no local ID in
+  `contacts_sync_metadata` (or legacy `contacts_local_id`)
   matches an existing local contact only on an exact, unambiguous first+last
   name match (no fuzzy matching), otherwise it's created as a new Person. When
   Google's copy wins the record-level last-write-wins comparison, only fields
@@ -164,8 +169,12 @@ conflict.
 - Google's People API has only one `middleName` string, unlike our ordered
   `middle_names` array. The current projection leaves Google's component
   empty and preserves canonical middle names in the readable
-  `real_MiddleNames` JSON field; contacts imported without readable fields or
-  legacy metadata retain Google's supplied middle-name component.
+  `real_MiddleNames` JSON field. Empty canonical name fields are omitted from
+  `userDefined` and listed in the `empty_fields` array of
+  `contacts_sync_metadata`; the importer also reads the previous readable
+  format with explicit empty values or a `real_EmptyFields` marker. Contacts
+  imported without readable fields or legacy metadata retain Google's supplied
+  middle-name component.
 - Keep public verification pages available without login: home page with app
   purpose and privacy policy at `/privacy`.
 - Sharing: an owner can share an individual Person with another account

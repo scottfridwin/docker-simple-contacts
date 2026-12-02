@@ -22,30 +22,33 @@ yet automated.
 ## How matching works (read this first)
 
 There is **no fuzzy matching** (no name/email similarity check) anywhere in
-the sync path. The only link between a local `Person` and a remote Google
-contact is an explicit, machine-written tag:
+the sync path. A remote contact is recognized by the `local_id` member of a
+machine-written `contacts_sync_metadata` userDefined field or, for unlinked
+records, an exact unambiguous first+last name match:
 
-- On every export (local → Google), we write a Google **userDefined** field
-  `contacts_local_id` = the Person's UUID (`toGooglePerson`).
-- On every import (Google → local), we read that same field back
+- On every export (local → Google), we write the local Person UUID inside the
+  `contacts_sync_metadata` JSON value (`toGooglePerson`). The same value
+  includes the exported-name baseline and intentionally empty name fields.
+- On every import (Google → local), we parse that metadata back
   (`remoteToLocal` → `local_id`). If it's present and parses as a UUID, the
   remote record is treated as "this Person, possibly changed." If it's
   **absent or unparseable, the remote record is always treated as a brand
-  new contact** and a new local `Person` is created - regardless of whether
-  a Person with the same name/email already exists locally.
+  new contact** and a new local `Person` is created - unless it matches an
+  unlinked contact by the exact-name matching rule below. Legacy
+  `contacts_local_id` values are read during transition but are no longer
+  written.
 
 Practical implications:
 - A contact that already exists in both places *before* the account was ever
-  connected only gets linked together if a full export ties them by writing
-  `contacts_local_id` back into that specific Google contact. Whether that
-  happens for a given contact vs. creating a duplicate is exactly what
-  scenario 7 below tests.
-- Per-account linkage is tracked twice: (a) the `contacts_local_id`
-  userDefined field on the Google side, and (b) the `sync_record_links`
-  table locally (`sync_account_id`, `person_id`, `remote_id`). (b) lets the
-  *same* local Person be linked to a *different* remote contact per
-  connected account (needed for multi-account mirroring); (a) is what makes
-  import-side matching possible at all.
+  connected can link through an exact, unambiguous first+last name match.
+  Otherwise a full export can tie it by writing its `local_id` into
+  `contacts_sync_metadata`. Scenario 7 below tests this matching behavior.
+- Per-account linkage is tracked twice: (a) the `local_id` value in
+  `contacts_sync_metadata` on the Google side, and (b) the
+  `sync_record_links` table locally (`sync_account_id`, `person_id`,
+  `remote_id`). (b) lets the *same* local Person be linked to a *different*
+  remote contact per connected account (needed for multi-account mirroring);
+  (a) helps import-side matching.
 
 ## Timing model (matters for "how long until I see it")
 
@@ -109,19 +112,20 @@ fixed" note in scenario 8 below).
 a brand-new contact (not previously synced).
 
 **Expected:** On the next pull (piggybacked on any local job, or on the
-account's next due interval), `mergeRemoteRecord` sees no `contacts_local_id`
-→ creates a new local `Person` (`remoteToLocal` returns `localID == nil`)
-→ adds the new local UUID (`contacts_local_id`) to Google's user-defined
-fields without rewriting other contact fields → records the mapping in
+account's next due interval), `mergeRemoteRecord` sees no local ID in
+`contacts_sync_metadata` → creates a new local `Person`
+(`remoteToLocal` returns `localID == nil`) → adds the new local UUID to the
+Google `contacts_sync_metadata` value without rewriting other contact fields
+→ records the mapping in
 `sync_record_links`. Relationship resolution is deferred until the pull has
 imported all contacts.
 
 **Verify:** New Person appears in the app with all mapped fields (name,
 phones, emails, addresses, org, notes, nickname, birthdate, relations).
 `sync_record_links` has a row for (account, new person). The Google contact
-now carries a `contacts_local_id` userDefined value it didn't have before.
-Its existing Google relationships and other contact fields remain unchanged
-while the tag is added.
+now carries a `contacts_sync_metadata` userDefined value with the new local
+UUID. Its existing Google relationships and other contact fields remain
+unchanged while the metadata is added.
 
 If a local photo is changed while a Google photo is being downloaded, the
 import is rejected rather than overwriting the local edit. The current pull
@@ -142,10 +146,10 @@ string `"Unknown"` rather than rejecting the record.
 including a `local_id` field), calls `UpsertRecord` with no `ExternalID` →
 Google `createContact` → `linkRecord` stores the new `sync_record_links` row.
 The same tick's `pullRemote` will then see this same contact come back
-*from* Google in the connections list (still fine - `contacts_local_id` is
-already present, so `remoteToLocal` resolves it as an existing Person and
-takes the "existing" branch of `mergeRemoteRecord`, which just re-confirms
-the link and compares timestamps - no duplicate is created).
+*from* Google in the connections list (still fine - the local ID is already
+present in `contacts_sync_metadata`, so `remoteToLocal` resolves it as an
+existing Person and takes the "existing" branch of `mergeRemoteRecord`, which
+just re-confirms the link and compares timestamps - no duplicate is created).
 
 **Verify:** Contact appears in Google Contacts with the same field values.
 Exactly one `sync_record_links` row for it. No duplicate local Person is
@@ -229,7 +233,8 @@ fix; a full resync alone does not retry them.
 
 ## 7. New contact added in both locations - what decides "same person"?
 
-**FIXED (2026-09-10):** A new contact with no `contacts_local_id` tag now
+**FIXED (2026-09-10):** A new contact with no local ID in
+`contacts_sync_metadata` now
 first tries an **exact first+last name match** against existing,
 not-yet-linked local contacts (`findUnlinkedMatch`/`FindByExactName`) before
 creating a duplicate. Exactly one match links the two; zero or more than one
@@ -245,7 +250,7 @@ with no relationship to the local one.
 
 **Expected:** The next pull matches the incoming "Jane Doe" to the existing
 local one instead of creating a duplicate (`reconcileExisting` runs exactly
-as if `contacts_local_id` had already resolved to it), then applies the same
+as if the metadata local ID had already resolved to it), then applies the same
 last-write-wins comparison as any other already-linked contact. Result:
 **exactly one Jane Doe** in the app and exactly one in Google, now linked.
 
@@ -256,7 +261,7 @@ case (two existing unlinked local contacts with the identical first+last
 name) still falls back to creating a duplicate rather than guessing.
 
 **Verify:** `sync_record_links` has exactly one row for the pre-existing
-Person's ID; the Google contact carries `contacts_local_id` pointing at it;
+Person's ID; the Google contact's `contacts_sync_metadata.local_id` points at it;
 no second Person or second Google contact exists.
 
 ## 8. Complementary modifications to the same contact
@@ -350,7 +355,7 @@ timestamp comparison:
 - If a pull runs first and observes the Google-side edit while the local
   Person is already soft-deleted, `mergeRemoteRecord`'s "local not found /
   soft-deleted" handling applies: if the remote isn't itself a tombstone, it
-  is treated as brand new (no `contacts_local_id` significance survives a
+  is treated as brand new (no local-ID metadata significance survives a
   hard-delete's cascade, but a *soft*-deleted local person is still found by
   `people.Get`... check this: `people.Get` presumably excludes soft-deleted
   rows and returns `ErrNotFound`, at which point the code checks
@@ -374,7 +379,7 @@ Google) or should instead respect the local delete and skip re-creating it.
     existing local Person (not just ones already linked to account 1) →
     expect brand-new Google contacts to appear in account 2 for every local
     Person, each independently linked via its own `sync_record_links` row
-    and its own `contacts_local_id` tag on account 2's copy. Confirm this
+    and its own `contacts_sync_metadata.local_id` on account 2's copy. Confirm this
     doesn't collide with or duplicate anything already linked to account 1 -
     the two Google-side copies are genuinely separate contacts owned by
     different Google accounts, both mapped to the same one local Person.
@@ -425,7 +430,7 @@ Google) or should instead respect the local delete and skip re-creating it.
 17. **Incremental sync token expiry (HTTP 410 Gone).** `pullRemote` catches
     this and restarts a full pull from an empty cursor. Verify this doesn't
     re-create local duplicates for contacts already linked (it shouldn't,
-    since `contacts_local_id` still matches) and does correctly pick up
+    since `contacts_sync_metadata.local_id` still matches) and does correctly pick up
     anything genuinely new.
 
 18. **Reauthorization required (revoked/expired refresh token).**
@@ -473,7 +478,8 @@ Google) or should instead respect the local delete and skip re-creating it.
     second, redundant row.
 
 22. **Reserved metadata and custom-field round trip.** Confirm
-    `google_resource_name` (legacy), `_google_updated_at`, `contacts_local_id`,
+    `google_resource_name` (legacy), `_google_updated_at`,
+    `contacts_sync_metadata`, legacy `contacts_local_id`,
     `contacts_pronouns`, and the chunked `contacts_name_presentation` metadata
     never appear as editable custom fields in the UI. User `custom_fields`
     should sync through Google `userDefined` entries in both directions:

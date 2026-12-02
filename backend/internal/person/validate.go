@@ -18,6 +18,10 @@ const (
 	ReservedNamePresentationPrefix = "contacts_name_presentation"
 	// ReservedGoogleNameFieldPrefix marks readable canonical-name sync fields.
 	ReservedGoogleNameFieldPrefix = "real_"
+	// ReservedGoogleSyncMetadataKey stores opaque Google sync metadata.
+	ReservedGoogleSyncMetadataKey = "contacts_sync_metadata"
+	// LegacyGoogleLocalIDKey remains reserved for old Google contact tags.
+	LegacyGoogleLocalIDKey = "contacts_local_id"
 	// ReservedGooglePronounsKey is the readable Google user-defined pronouns label.
 	ReservedGooglePronounsKey = "Pronouns"
 	// LegacyGooglePronounsKey remains reserved for backward-compatible imports.
@@ -108,6 +112,7 @@ func validateNewReservedCustomFields(fields, existing map[string]any) Validation
 		trimmedKey := strings.TrimSpace(key)
 		reserved := strings.HasPrefix(trimmedKey, ReservedNamePresentationPrefix) ||
 			strings.HasPrefix(trimmedKey, ReservedGoogleNameFieldPrefix) ||
+			trimmedKey == ReservedGoogleSyncMetadataKey || trimmedKey == LegacyGoogleLocalIDKey ||
 			trimmedKey == ReservedGooglePronounsKey || trimmedKey == LegacyGooglePronounsKey
 		if reserved {
 			if _, found := existing[key]; !found {
