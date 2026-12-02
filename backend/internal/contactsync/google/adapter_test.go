@@ -307,6 +307,42 @@ func TestMultipleMiddleNamesRoundTripThroughGoogle(t *testing.T) {
 	}
 }
 
+func TestFirstNameOnlyGoogleRoundTripPreservesEmptyLastName(t *testing.T) {
+	record := personToRecord(person.Person{
+		FirstName:   "Mononym",
+		MiddleNames: []string{},
+	}, "")
+
+	out := mustGooglePerson(t, record, "")
+	if len(out.Names) != 1 || out.Names[0].GivenName != "Mononym" || out.Names[0].FamilyName != "" {
+		t.Fatalf("exported names = %+v, want given name with an empty family name", out.Names)
+	}
+	encodedName, err := json.Marshal(out.Names[0])
+	if err != nil {
+		t.Fatalf("marshal Google name: %v", err)
+	}
+	if !strings.Contains(string(encodedName), `"familyName":""`) {
+		t.Fatalf("marshaled Google name = %s, want empty familyName", encodedName)
+	}
+
+	imported := toProviderRecord(out, nil)
+	lastName, ok := imported.Record.Fields["last_name"]
+	if !ok || !lastName.IsSet || lastName.Value != "" {
+		t.Fatalf("imported last_name field = %+v, want explicitly set empty string", lastName)
+	}
+	create, _ := remoteToLocal(imported)
+	if create.FirstName != "Mononym" || create.LastName != "" {
+		t.Fatalf("re-imported name = %q %q, want %q and an empty last name", create.FirstName, create.LastName, "Mononym")
+	}
+	update := fieldAwareUpdate(imported.Record.Fields, create)
+	if !update.LastNameSet || update.LastName == nil || *update.LastName != "" {
+		t.Fatalf("remote update last_name = %+v (set=%v), want explicitly set empty string", update.LastName, update.LastNameSet)
+	}
+	if errs := person.ValidateCreate(create); errs.HasErrors() {
+		t.Fatalf("imported first-name-only contact is invalid: %v", errs)
+	}
+}
+
 func TestBusinessContactGoogleRoundTrip(t *testing.T) {
 	org := &contactsync.Organization{Name: "Bob's Plumbing"}
 	record := personToRecord(person.Person{Organization: org}, "")

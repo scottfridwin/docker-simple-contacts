@@ -281,6 +281,9 @@ an already-imported edit over a newer local override. Google-side suffix edits a
 presentation metadata is present: retain the local suffix and annotation and
 log the ambiguity.
 
+`last_name` is optional. Google export/import preserves an empty family name
+instead of substituting a placeholder.
+
 For linked contacts, missing or invalid metadata preserves the existing local
 name and is logged. Canonical-name recovery from Google alone is impossible
 without the metadata. Existing local custom fields colliding with the reserved

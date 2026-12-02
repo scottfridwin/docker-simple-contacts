@@ -1646,9 +1646,6 @@ func remoteToLocal(record contactsync.ProviderRecord) (person.CreateInput, *uuid
 	if firstName == "" && !hasOrganizationName && !fieldBool(record.Record.Fields, "name_presentation") {
 		firstName = "Unknown"
 	}
-	if lastName == "" && !hasOrganizationName && !fieldBool(record.Record.Fields, "name_presentation") {
-		lastName = "Unknown"
-	}
 	create := person.CreateInput{
 		FirstName:    firstName,
 		MiddleNames:  middleNames,
@@ -2168,7 +2165,7 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 		middle = strings.Fields(trimmed)
 	}
 	fields["middle_names"] = contactsync.FieldState{IsSet: true, Value: middle, UpdatedAt: updatedAt}
-	fields["last_name"] = contactsync.FieldState{IsSet: name.FamilyName != "", Value: name.FamilyName, UpdatedAt: updatedAt}
+	fields["last_name"] = contactsync.FieldState{IsSet: len(in.Names) > 0, Value: name.FamilyName, UpdatedAt: updatedAt}
 	fields["suffix"] = contactsync.FieldState{IsSet: len(in.Names) > 0, Value: name.HonorificSuffix, UpdatedAt: updatedAt}
 	phones := make([]contactsync.LabeledValue, 0, len(in.PhoneNumbers))
 	for _, number := range in.PhoneNumbers {
@@ -2305,9 +2302,6 @@ func toGooglePerson(record contactsync.Record, etag string) (googlePerson, error
 	hasPresentation := fieldString(record.Fields, "display_name_override") != "" || fieldString(record.Fields, "annotation") != ""
 	if firstName == "" && !hasOrganizationName && !hasPresentation {
 		firstName = "Unknown"
-	}
-	if lastName == "" && !hasOrganizationName && !hasPresentation {
-		lastName = "Unknown"
 	}
 	middleName := ""
 	if len(middleNames) > 0 {
