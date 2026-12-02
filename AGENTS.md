@@ -169,9 +169,10 @@ docs/design/            authoritative design documents
   name only. `sync_accounts.display_name` (the connected email) is for UI
   labeling only, never for identity matching.
 - **Sync UX rules**: keep sync metadata keys (`google_resource_name`
-  (legacy), `_google_updated_at`, `contacts_local_id`, `contacts_pronouns`,
-  and the `contacts_name_presentation` prefix)
-  reserved for system use; do not expose them as generic editable custom
+  (legacy), `_google_updated_at`, `contacts_local_id`, `Pronouns`, legacy
+  `contacts_pronouns`, the `real_` name-field prefix, and the legacy
+  `contacts_name_presentation` prefix) reserved for system use; do not expose
+  them as generic editable custom
   fields in list/detail UI. New Google syncs track remote record ids per
   account via the `sync_record_links` table, not `Person.custom_fields`.
   `Person.custom_fields`
@@ -186,11 +187,14 @@ docs/design/            authoritative design documents
   there before).
 - **Google name presentation:** `display_name` is exported in Google's single
   writable `givenName` component; `middleName`, `familyName`, and
-  `honorificSuffix` are empty. The native Google nickname and organization
-  fields remain separately synced. Reserved chunked
-  `contacts_name_presentation` metadata (version 2) preserves canonical first,
-  middle, and last names, suffix, nickname, organization name, override,
-  annotation, and the exported projection; version 1 metadata remains readable.
+  `honorificSuffix` are empty. Readable `real_*` user-defined fields preserve
+  canonical first/last names, ordered middle names as JSON arrays, suffix,
+  display-name override, annotation, and the exported-name baseline. Middle
+  names use numbered JSON fields only when needed to keep each value within
+  1024 characters. Nickname and organization remain in Google's native fields;
+  pronouns use the readable
+  `Pronouns` field. Continue reading legacy chunked
+  `contacts_name_presentation` versions 1 and 2 and `contacts_pronouns` entries.
   Google-side visible-name edits update the local override while preserving
   canonical names and annotation. If the annotation's parenthesized text is
   edited remotely, keep the local annotation and log the ambiguity. If
@@ -262,14 +266,15 @@ docs/design/            authoritative design documents
   initial sync never reached the local copy on a later "remote wins"
   merge — both are now included there too. `pronouns` has no native Google
   People API field, so it round-trips through a reserved userDefined entry
-  (`contacts_pronouns`, distinct from the user's own `custom_fields`)
+  (`Pronouns`, distinct from the user's own `custom_fields`)
   instead — exported by `toGooglePerson`, imported by `toProviderRecord`,
   and included in `fieldAwareUpdate` like any other field.
 - Google's People API has only one `middleName` string per name, unlike our
   ordered `middle_names` array. The current display-name projection leaves
-  Google's middle-name component empty and preserves canonical middle names in
-  reserved name-presentation metadata. Contacts imported without that metadata
-  still retain the middle-name components Google supplied.
+  Google's middle-name component empty and preserves canonical middle names
+  in the readable `real_MiddleNames` JSON field. Contacts imported without the
+  readable fields or legacy metadata still retain Google's supplied middle
+  name component.
 - **OAuth verification pages**: unauthenticated users must be able to view a
   public home page describing app purpose, and a public privacy policy page at
   `/privacy`.

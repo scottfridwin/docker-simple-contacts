@@ -31,11 +31,10 @@ import (
 
 const (
 	localIDUserDefinedKey = "contacts_local_id"
-	// pronounsUserDefinedKey stores pronouns as a Google custom field, since
-	// the People API has no native pronouns concept - reserved the same way
-	// localIDUserDefinedKey is, so it's excluded from the user's own
-	// custom_fields and not shown as a normal editable field.
-	pronounsUserDefinedKey         = "contacts_pronouns"
+	// Google has no native pronouns field; both labels remain reserved for
+	// backward-compatible import, while new exports use the readable label.
+	pronounsUserDefinedKey         = person.ReservedGooglePronounsKey
+	legacyPronounsUserDefinedKey   = person.LegacyGooglePronounsKey
 	namePresentationUserDefinedKey = person.ReservedNamePresentationPrefix
 	remoteUpdatedFieldKey          = "_google_updated_at"
 	googleIssuer                   = "https://accounts.google.com"
@@ -2275,6 +2274,7 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 	applyNamePresentation(in, name, fields, updatedAt)
 	localIDSeen := false
 	localIDAmbiguous := false
+	pronouns, hasNewPronouns, legacyPronouns := "", false, ""
 	for _, item := range in.UserDefined {
 		if isNamePresentationKey(item.Key) {
 			continue
@@ -2296,9 +2296,12 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 			continue
 		}
 		if item.Key == pronounsUserDefinedKey {
-			if value := strings.TrimSpace(item.Value); value != "" {
-				fields["pronouns"] = contactsync.FieldState{IsSet: true, Value: value, UpdatedAt: updatedAt}
-			}
+			pronouns = strings.TrimSpace(item.Value)
+			hasNewPronouns = true
+			continue
+		}
+		if item.Key == legacyPronounsUserDefinedKey {
+			legacyPronouns = strings.TrimSpace(item.Value)
 			continue
 		}
 		if key := strings.TrimSpace(item.Key); key != "" {
@@ -2308,6 +2311,10 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 	if localIDAmbiguous {
 		delete(fields, "local_id")
 	}
+	if !hasNewPronouns {
+		pronouns = legacyPronouns
+	}
+	fields["pronouns"] = contactsync.FieldState{IsSet: true, Value: pronouns, UpdatedAt: updatedAt}
 	fields["custom_fields"] = contactsync.FieldState{IsSet: true, Value: person.SanitizeCustomFieldsForSync(customFields), UpdatedAt: updatedAt}
 	labels, isFavorite := resolveMemberships(in.Memberships, resolver)
 	fields["labels"] = contactsync.FieldState{IsSet: true, Value: labels, UpdatedAt: updatedAt}
@@ -2389,9 +2396,12 @@ func toGooglePerson(record contactsync.Record, etag string) (googlePerson, error
 	for key, value := range fieldCustomFields(record.Fields, "custom_fields") {
 		key = strings.TrimSpace(key)
 		if isNamePresentationKey(key) {
-			return googlePerson{}, fmt.Errorf("custom field %q conflicts with reserved google name presentation metadata", key)
+			return googlePerson{}, fmt.Errorf("custom field %q conflicts with reserved Google name fields", key)
 		}
-		if key == "" || key == localIDUserDefinedKey || key == pronounsUserDefinedKey {
+		if key == pronounsUserDefinedKey || key == legacyPronounsUserDefinedKey {
+			return googlePerson{}, fmt.Errorf("custom field %q conflicts with reserved Google pronouns field", key)
+		}
+		if key == "" || key == localIDUserDefinedKey {
 			continue
 		}
 		if str, ok := stringifyCustomFieldValue(value); ok {

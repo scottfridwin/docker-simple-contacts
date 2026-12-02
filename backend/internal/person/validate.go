@@ -14,23 +14,30 @@ import (
 
 // Custom field policy constants (from implementation decisions).
 const (
+	// ReservedNamePresentationPrefix marks legacy Google name-presentation data.
 	ReservedNamePresentationPrefix = "contacts_name_presentation"
-	MaxCustomFields                = 64
-	MaxKeyLength                   = 64
-	MaxStringValueLength           = 1024
-	MaxNameLength                  = 255
-	MaxMiddleNames                 = 16
-	MaxPhoneNumbers                = 10
-	MaxPhoneNumberLength           = 50
-	MaxEmails                      = 10
-	MaxEmailLength                 = 254
-	MaxLabelLength                 = 50
-	MaxAddresses                   = 10
-	MaxAddressFieldLength          = 255
-	MaxOrgFieldLength              = 255
-	MaxNotesLength                 = 4096
-	MaxPersonLabels                = 25
-	MaxPersonLabelLength           = 64
+	// ReservedGoogleNameFieldPrefix marks readable canonical-name sync fields.
+	ReservedGoogleNameFieldPrefix = "real_"
+	// ReservedGooglePronounsKey is the readable Google user-defined pronouns label.
+	ReservedGooglePronounsKey = "Pronouns"
+	// LegacyGooglePronounsKey remains reserved for backward-compatible imports.
+	LegacyGooglePronounsKey = "contacts_pronouns"
+	MaxCustomFields         = 64
+	MaxKeyLength            = 64
+	MaxStringValueLength    = 1024
+	MaxNameLength           = 255
+	MaxMiddleNames          = 16
+	MaxPhoneNumbers         = 10
+	MaxPhoneNumberLength    = 50
+	MaxEmails               = 10
+	MaxEmailLength          = 254
+	MaxLabelLength          = 50
+	MaxAddresses            = 10
+	MaxAddressFieldLength   = 255
+	MaxOrgFieldLength       = 255
+	MaxNotesLength          = 4096
+	MaxPersonLabels         = 25
+	MaxPersonLabelLength    = 64
 )
 
 var emailPattern = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
@@ -98,9 +105,13 @@ func ValidateCreate(in CreateInput) ValidationErrors {
 func validateNewReservedCustomFields(fields, existing map[string]any) ValidationErrors {
 	var errs ValidationErrors
 	for key := range fields {
-		if strings.HasPrefix(strings.TrimSpace(key), ReservedNamePresentationPrefix) {
+		trimmedKey := strings.TrimSpace(key)
+		reserved := strings.HasPrefix(trimmedKey, ReservedNamePresentationPrefix) ||
+			strings.HasPrefix(trimmedKey, ReservedGoogleNameFieldPrefix) ||
+			trimmedKey == ReservedGooglePronounsKey || trimmedKey == LegacyGooglePronounsKey
+		if reserved {
 			if _, found := existing[key]; !found {
-				errs = append(errs, ValidationError{Field: "custom_fields." + key, Message: "key uses a reserved system prefix"})
+				errs = append(errs, ValidationError{Field: "custom_fields." + key, Message: "key is reserved for Google sync system fields"})
 			}
 		}
 	}

@@ -3,14 +3,20 @@ const RESERVED_SYNC_FIELDS = new Set([
   '_google_updated_at',
   'contacts_local_id',
   'contacts_pronouns',
+  'Pronouns',
 ]);
 
 export const GOOGLE_NAME_PRESENTATION_PREFIX = 'contacts_name_presentation';
+export const GOOGLE_READABLE_NAME_FIELDS_PREFIX = 'real_';
 
 export function isGoogleNamePresentationField(key: string): boolean {
-  return key.trimStart().startsWith(GOOGLE_NAME_PRESENTATION_PREFIX);
+  const normalizedKey = key.trim();
+  return (
+    normalizedKey.startsWith(GOOGLE_NAME_PRESENTATION_PREFIX) ||
+    normalizedKey.startsWith(GOOGLE_READABLE_NAME_FIELDS_PREFIX)
+  );
 }
 
 export function isReservedSyncField(key: string): boolean {
-  return RESERVED_SYNC_FIELDS.has(key) || isGoogleNamePresentationField(key);
+  return RESERVED_SYNC_FIELDS.has(key.trim()) || isGoogleNamePresentationField(key);
 }

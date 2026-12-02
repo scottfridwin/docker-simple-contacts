@@ -22,11 +22,15 @@ describe('validateKey', () => {
     expect(validateKey('')).not.toBeNull();
     expect(validateKey('   ')).not.toBeNull();
     expect(validateKey('contacts_pronouns')).not.toBeNull();
+    expect(validateKey('Pronouns')).not.toBeNull();
+    expect(validateKey(' Pronouns ')).not.toBeNull();
     expect(validateKey('contacts_local_id')).not.toBeNull();
     expect(validateKey('contacts_name_presentation')).not.toBeNull();
     expect(validateKey('contacts_name_presentation_1')).not.toBeNull();
     expect(validateKey('contacts_name_presentation_23')).not.toBeNull();
     expect(validateKey('  contacts_name_presentation_24')).not.toBeNull();
+    expect(validateKey('real_FirstName')).not.toBeNull();
+    expect(validateKey(' real_CustomField ')).not.toBeNull();
     expect(validateKey('has\ttab')).not.toBeNull();
     expect(validateKey('a'.repeat(65))).not.toBeNull();
   });

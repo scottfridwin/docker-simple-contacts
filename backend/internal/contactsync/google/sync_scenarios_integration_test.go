@@ -994,7 +994,7 @@ func TestScenario_NoOpRemoteMergeDoesNotLoop(t *testing.T) {
 
 // TestScenario_PronounsSyncBothWays guards the pronouns sync feature: since
 // the People API has no native pronouns concept, pronouns round-trip through
-// a reserved userDefined entry (contacts_pronouns) instead of a normal
+// a reserved userDefined entry (Pronouns) instead of a normal
 // custom field - it must not show up in CustomFields, and an edit made
 // directly in Google must reach the local copy on a later sync.
 func TestScenario_PronounsSyncBothWays(t *testing.T) {
