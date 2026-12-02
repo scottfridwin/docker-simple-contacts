@@ -75,9 +75,10 @@ docs/design/            authoritative design documents
   required; `last_name` is optional; `middle_names` (ordered string array);
   `suffix` (optional name suffix); `display_name_override` and `annotation`
   (optional nullable presentation fields, each up to 255 UTF-8 bytes);
-  `display_name` (effective presentation derived from canonical name parts or
-  organization name, with any override, suffix, and annotation applied — not
-  settable); `nickname`, `pronouns`, `birthdate` (ISO-8601 date string,
+  `display_name` (read-only presentation: override; otherwise nickname plus
+  last name; otherwise first name, last name, and suffix; otherwise
+  organization name. Middle names are excluded, and annotation is appended in
+  parentheses); `nickname`, `pronouns`, `birthdate` (ISO-8601 date string,
   YYYY-MM-DD), `emails` (ordered array of labeled entries, max 10:
   `{label, value}`, value must be a valid email address ≤ 254 chars),
   `phone_numbers` (ordered array of labeled entries, max 10: `{label, value}`,
@@ -181,16 +182,21 @@ docs/design/            authoritative design documents
   `userDefined` authoritatively from `custom_fields` plus the reserved
   `contacts_local_id` tag on every write (no longer merges with whatever was
   there before).
-- **Google name presentation:** `suffix`, `annotation`, and canonical name
-  parts remain distinct local values. When `display_name_override` is present,
-  the Google adapter projects it into Google name parts and encodes the real
-  suffix plus annotation in `honorificSuffix`; reserved chunked
-  `contacts_name_presentation` metadata preserves the canonical name and
-  projection. With valid metadata, imported Google name edits update the
-  override without replacing canonical names. If metadata is missing or
-  invalid for a linked contact, preserve the existing local name and log the
-  problem. A Google-side suffix edit is ambiguous when this metadata is
-  present, so preserve the local suffix and annotation and log the ambiguity.
+- **Google name presentation:** `display_name` is exported in Google's single
+  writable `givenName` component; `middleName`, `familyName`, and
+  `honorificSuffix` are empty. The native Google nickname and organization
+  fields remain separately synced. Reserved chunked
+  `contacts_name_presentation` metadata (version 2) preserves canonical first,
+  middle, and last names, suffix, nickname, organization name, override,
+  annotation, and the exported projection; version 1 metadata remains readable.
+  Google-side visible-name edits update the local override while preserving
+  canonical names and annotation. If the annotation's parenthesized text is
+  edited remotely, keep the local annotation and log the ambiguity. If
+  metadata is missing or invalid for a linked contact, preserve the existing
+  local name and log the problem. A Google-side suffix-component edit is
+  ambiguous, so preserve the local suffix and annotation and log it. Migration
+  `000023_display_name_projection` recomputes persisted display names and
+  clears Google cursors so each account's next sync re-exports the projection.
 - **Sync robustness**: a single record failing to merge/export is logged
   and skipped, not treated as fatal for the whole pull/export - and the
   cursor returned reflects whatever progress was actually made, never a
@@ -258,14 +264,10 @@ docs/design/            authoritative design documents
   instead — exported by `toGooglePerson`, imported by `toProviderRecord`,
   and included in `fieldAwareUpdate` like any other field.
 - Google's People API has only one `middleName` string per name, unlike our
-  ordered `middle_names` array - exporting used to take only the first
-  local middle name, silently dropping the rest, so a local database lost
-  and rebuilt from Google would have lost every middle name past the
-  first. `toGooglePerson` now joins every local middle name into that one
-  string with a space, and `toProviderRecord` splits it back apart on
-  import - which means a single middle name that legitimately contains a
-  space (e.g. "Anne Marie" as one name) will round-trip as two separate
-  entries instead, an inherent limitation of Google's single-string schema.
+  ordered `middle_names` array. The current display-name projection leaves
+  Google's middle-name component empty and preserves canonical middle names in
+  reserved name-presentation metadata. Contacts imported without that metadata
+  still retain the middle-name components Google supplied.
 - **OAuth verification pages**: unauthenticated users must be able to view a
   public home page describing app purpose, and a public privacy policy page at
   `/privacy`.

@@ -189,17 +189,19 @@ A `Person` has:
   either `first_name` or `organization.name` must be non-blank)
 - `middle_names` (optional ordered array of strings)
 - `suffix` (optional name suffix, e.g. `Jr.`; not a general annotation field,
-  synchronized with Google's `honorificSuffix`)
+  retained as canonical data during Google sync)
 - `display_name_override` and `annotation` (optional nullable strings, each
   at most 255 UTF-8 bytes). A non-blank override replaces the derived name for
-  presentation without changing canonical names; the real suffix follows it.
+  presentation without changing canonical names or appending the canonical
+  suffix. Otherwise, a nickname plus last name takes precedence over first
+  name plus last name plus suffix. Middle names are excluded from the default
+  display name; organization name is used when there is no personal name.
   A non-blank annotation is appended in parentheses. Empty or whitespace-only
   inputs are stored as absent; non-blank values retain their original
   whitespace. PATCH omission preserves each field; `null` or whitespace-only
   input clears it.
-- `display_name` (read-only effective presentation; otherwise derived from name
-  parts, or the organization name when there is no personal name). Existing
-  derived suffix behavior remains unchanged without an override.
+- `display_name` (read-only effective presentation using the precedence above,
+  with annotation appended in parentheses).
 - `nickname`, `pronouns` (optional strings)
 - `birthdate` (optional ISO-8601 date string, `YYYY-MM-DD`)
 - `emails` (optional array of labeled entries, max 10: `{label, value}`, value
@@ -350,14 +352,20 @@ Google callback behavior:
 
 ### Google name presentation
 
-When a display-name override is set, Google receives its whitespace-separated
-first, middle and last parts as the corresponding name fields. The real suffix
-and parenthesized annotation are rendered in `honorificSuffix`. Chunked
-`userDefined` metadata under the reserved `contacts_name_presentation` prefix
-stores the canonical name and exported projection. Google-side name edits
-change the override while preserving the canonical name.
-Successful imports acknowledge the edit in Google metadata so a later pull
-does not replay it over a newer local override.
+Google receives the effective `display_name` in its writable `givenName`
+component; `middleName`, `familyName`, and `honorificSuffix` are left empty.
+Google's native nickname and organization fields remain separately synced.
+Version 2 chunked `userDefined` metadata under the reserved
+`contacts_name_presentation` prefix preserves canonical name parts, suffix,
+nickname, organization name, override, annotation, and the exported
+projection. Version 1 metadata remains readable. Google-side visible-name
+edits update the local Display Name override while retaining canonical names
+and annotation. Successful imports acknowledge the edit and restore the
+projection so later pulls do not replay it over a newer local override.
+
+The display-name migration recomputes existing persisted names and clears all
+Google sync cursors, causing each account's next sync to re-export the new
+projection.
 
 If that metadata is missing or invalid, a linked contact's existing local name
 is preserved and the problem is logged. Canonical-name recovery from Google

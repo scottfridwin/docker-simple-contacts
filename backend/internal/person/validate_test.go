@@ -359,22 +359,19 @@ func TestValidateNotes(t *testing.T) {
 }
 
 func TestDeriveDisplayName(t *testing.T) {
-	got := DeriveDisplayName("Scott", []string{"A", "B"}, "Fridlund", nil, nil)
-	if got != "Scott A B Fridlund" {
-		t.Errorf("DeriveDisplayName = %q", got)
-	}
-	if got := DeriveDisplayName("Scott", nil, "Fridlund", nil, nil); got != "Scott Fridlund" {
+	got := DeriveDisplayName("Scott", "Fridlund", nil, nil, nil)
+	if got != "Scott Fridlund" {
 		t.Errorf("DeriveDisplayName = %q", got)
 	}
 	suffix := "Neighbor"
-	if got := DeriveDisplayName("Bob", nil, "", &suffix, nil); got != "Bob (Neighbor)" {
+	if got := DeriveDisplayName("Bob", "", &suffix, nil, nil); got != "Bob Neighbor" {
 		t.Errorf("DeriveDisplayName = %q", got)
 	}
 	org := &contactsync.Organization{Name: "Bob's Plumbing"}
-	if got := DeriveDisplayName("", nil, "", nil, org); got != "Bob's Plumbing" {
+	if got := DeriveDisplayName("", "", nil, nil, org); got != "Bob's Plumbing" {
 		t.Errorf("organization display name = %q", got)
 	}
-	if got := DeriveDisplayName("Bob", nil, "", nil, org); got != "Bob" {
+	if got := DeriveDisplayName("Bob", "", nil, nil, org); got != "Bob" {
 		t.Errorf("personal display name = %q", got)
 	}
 }

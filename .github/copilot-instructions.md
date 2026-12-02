@@ -105,14 +105,14 @@ conflict.
   `userDefined` authoritatively from `custom_fields` plus the reserved
   `contacts_local_id` tag on every write (no longer merges with whatever was
   there before).
-- Google name presentation is provider-specific: when
-  `display_name_override` is present, its whitespace-separated parts are
-  projected into Google's name fields, while the actual suffix and annotation
-  are encoded in `honorificSuffix`. Reserved chunked
-  `contacts_name_presentation` metadata preserves canonical names. Do not
-  repurpose canonical name fields to imitate provider formatting; follow
-  [AGENTS.md](../AGENTS.md) for missing/invalid metadata and ambiguous remote
-  suffix-edit behavior.
+- Google name presentation is provider-specific: export `display_name` in
+  Google's writable `givenName` component and leave `middleName`, `familyName`,
+  and `honorificSuffix` empty. The native Google nickname and organization
+  fields remain separate. Version 2 chunked `contacts_name_presentation`
+  metadata preserves canonical names, nickname, organization name, override,
+  annotation, and projection; continue reading version 1. Do not repurpose
+  canonical name fields to imitate provider formatting; follow [AGENTS.md](../AGENTS.md)
+  for Google-side edits and missing/invalid metadata.
 - Sync robustness: a single record failing to merge/export is logged and
   skipped, not treated as fatal for the whole pull/export - and the cursor
   returned reflects whatever progress was actually made, never a stale
@@ -157,11 +157,10 @@ conflict.
   exported by `toGooglePerson`, imported by `toProviderRecord`, and included
   in `fieldAwareUpdate` like any other field.
 - Google's People API has only one `middleName` string, unlike our ordered
-  `middle_names` array - `toGooglePerson` joins every local middle name
-  into it with a space (was only the first, silently dropping the rest),
-  and `toProviderRecord` splits it back apart on import. A single middle
-  name that legitimately contains a space round-trips as two entries
-  instead - an inherent limitation of Google's single-string schema.
+  `middle_names` array. The current projection leaves Google's component
+  empty and preserves canonical middle names in reserved presentation
+  metadata; contacts imported without that metadata retain Google's supplied
+  middle-name component.
 - Keep public verification pages available without login: home page with app
   purpose and privacy policy at `/privacy`.
 - Sharing: an owner can share an individual Person with another account

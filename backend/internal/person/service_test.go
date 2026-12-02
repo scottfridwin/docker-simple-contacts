@@ -47,7 +47,7 @@ func TestNamePresentationCreateUpdateAndClear(t *testing.T) {
 	svc := NewService(newMemStore(), notifier)
 	override, annotation, suffix := "Johnny Doe", "Neighbor", "Jr."
 	p, validation, err := svc.Create(ctx, CreateInput{FirstName: "John", LastName: "Doe", Suffix: &suffix, DisplayNameOverride: &override, Annotation: &annotation})
-	if err != nil || validation.HasErrors() || p.DisplayName != "Johnny Doe Jr. (Neighbor)" {
+	if err != nil || validation.HasErrors() || p.DisplayName != "Johnny Doe (Neighbor)" {
 		t.Fatalf("create = %+v, %v, %v", p, validation, err)
 	}
 	snapshot := notifier.events[0].Snapshot
@@ -56,15 +56,15 @@ func TestNamePresentationCreateUpdateAndClear(t *testing.T) {
 	}
 	first := "Jonathan"
 	p, validation, err = svc.Update(ctx, p.ID, UpdateInput{FirstName: &first, FirstNameSet: true})
-	if err != nil || validation.HasErrors() || p.DisplayName != "Johnny Doe Jr. (Neighbor)" {
+	if err != nil || validation.HasErrors() || p.DisplayName != "Johnny Doe (Neighbor)" {
 		t.Fatalf("preserve = %+v, %v, %v", p, validation, err)
 	}
 	p, validation, err = svc.Update(ctx, p.ID, UpdateInput{DisplayNameOverrideSet: true})
-	if err != nil || validation.HasErrors() || p.DisplayName != "Jonathan Doe (Neighbor)" || p.DisplayNameOverride != nil {
+	if err != nil || validation.HasErrors() || p.DisplayName != "Jonathan Doe Jr. (Neighbor)" || p.DisplayNameOverride != nil {
 		t.Fatalf("clear override = %+v, %v, %v", p, validation, err)
 	}
 	p, validation, err = svc.Update(ctx, p.ID, UpdateInput{AnnotationSet: true, LastName: new(string), LastNameSet: true})
-	if err != nil || validation.HasErrors() || p.DisplayName != "Jonathan (Jr.)" || p.Annotation != nil {
+	if err != nil || validation.HasErrors() || p.DisplayName != "Jonathan Jr." || p.Annotation != nil {
 		t.Fatalf("clear annotation = %+v, %v, %v", p, validation, err)
 	}
 }
@@ -145,15 +145,29 @@ func TestReservedPresentationPrefixPreservesExistingFields(t *testing.T) {
 
 func TestPresentationNameFallbacks(t *testing.T) {
 	suffix, annotation, override := "Neighbor", "Friend", "Bob"
-	if got := PresentationName("Bob", nil, "", &suffix, nil, nil, &annotation); got != "Bob (Neighbor) (Friend)" {
+	if got := PresentationName("Bob", "", &suffix, nil, nil, nil, &annotation); got != "Bob Neighbor (Friend)" {
 		t.Fatal(got)
 	}
-	if got := PresentationName("Bob", nil, "", &suffix, nil, &override, &annotation); got != "Bob Neighbor (Friend)" {
+	if got := PresentationName("Bob", "", &suffix, nil, nil, &override, &annotation); got != "Bob (Friend)" {
+		t.Fatal(got)
+	}
+	nickname, lastName := "Bobby", "Doe"
+	if got := PresentationName("Robert", lastName, &suffix, &nickname, nil, nil, nil); got != "Bobby Doe" {
+		t.Fatal(got)
+	}
+	if got := PresentationName("Robert", lastName, nil, nil, nil, nil, nil); got != "Robert Doe" {
 		t.Fatal(got)
 	}
 	blank := "  "
-	if got := PresentationName("", nil, "", nil, &contactsync.Organization{Name: "Acme"}, &blank, &blank); got != "Acme" {
+	if got := PresentationName("", "", nil, nil, &contactsync.Organization{Name: "Acme"}, &blank, &blank); got != "Acme" {
 		t.Fatal(got)
+	}
+}
+
+func TestPresentationNameExcludesMiddleNames(t *testing.T) {
+	suffix := "Jr."
+	if got := DeriveDisplayName("John", "Doe", &suffix, nil, nil); got != "John Doe Jr." {
+		t.Fatalf("derived display name = %q", got)
 	}
 }
 
@@ -515,10 +529,28 @@ func TestServiceCreateDerivesDisplayName(t *testing.T) {
 		t.Fatalf("unexpected: err=%v verrs=%v", err, verrs)
 	}
 
-	if p.DisplayName != "Scott A Fridlund" {
+	if p.DisplayName != "Scott Fridlund" {
 		t.Errorf("DisplayName = %q, want derived", p.DisplayName)
 	}
 
+}
+
+func TestServiceCreateAndUpdateUseNicknameForDisplayName(t *testing.T) {
+	svc := NewService(newMemStore())
+	nickname := "Bill"
+	created, errs, err := svc.Create(context.Background(), CreateInput{
+		FirstName: "William", MiddleNames: []string{"Middle"}, LastName: "Smith", Nickname: &nickname,
+	})
+	if err != nil || errs.HasErrors() || created.DisplayName != "Bill Smith" {
+		t.Fatalf("create = %+v, %v, %v", created, errs, err)
+	}
+	updatedNickname := "Will"
+	updated, errs, err := svc.Update(context.Background(), created.ID, UpdateInput{
+		Nickname: &updatedNickname, NicknameSet: true,
+	})
+	if err != nil || errs.HasErrors() || updated.DisplayName != "Will Smith" {
+		t.Fatalf("update = %+v, %v, %v", updated, errs, err)
+	}
 }
 
 func TestServiceCreateValidationError(t *testing.T) {
@@ -1505,7 +1537,7 @@ func TestApplyUpdateCoversOptionalAndEmptyFields(t *testing.T) {
 		LabelsSet:       true,
 		IsFavorite:      &favorite, IsFavoriteSet: true,
 	})
-	if p.DisplayName != "Augusta King" || p.Nickname == nil || p.Pronouns == nil ||
+	if p.DisplayName != "Ada King" || p.Nickname == nil || p.Pronouns == nil ||
 		p.Birthdate == nil || p.IsFavorite != true || len(p.MiddleNames) != 0 ||
 		p.CustomFields == nil || p.Labels == nil {
 		t.Fatalf("unexpected updated person: %+v", p)
@@ -1569,7 +1601,7 @@ func TestPersonSnapshotAndUpdateHelpers(t *testing.T) {
 		LastName:     "Lovelace",
 		CustomFields: map[string]any{"a": "b", "n": float64(42)},
 	}
-	if got := DeriveDisplayName(p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.Organization); got != "Ada Byron King Lovelace" {
+	if got := DeriveDisplayName(p.FirstName, p.LastName, p.Suffix, p.Nickname, p.Organization); got != "Ada Lovelace" {
 		t.Fatalf("DeriveDisplayName = %q", got)
 	}
 	snapshot := p.Snapshot(nil)

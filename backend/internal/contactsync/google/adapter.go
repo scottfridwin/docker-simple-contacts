@@ -1314,7 +1314,9 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 
 	if remoteUpdatedAt.After(local.UpdatedAt) {
 		update := fieldAwareUpdate(remote.Record.Fields, remoteModel)
-		if fieldBool(remote.Record.Fields, "name_presentation_suffix_conflict") || fieldBool(remote.Record.Fields, "name_presentation_override_conflict") {
+		if fieldBool(remote.Record.Fields, "name_presentation_suffix_conflict") ||
+			fieldBool(remote.Record.Fields, "name_presentation_override_conflict") ||
+			fieldBool(remote.Record.Fields, "name_presentation_annotation_conflict") {
 			a.logger.Warn("google name presentation was edited ambiguously; preserving affected local fields", "person_id", local.ID, "external_id", remote.Record.ExternalID)
 		}
 		if fieldBool(remote.Record.Fields, "invalid_name_presentation") ||
@@ -1333,6 +1335,9 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 			update.LastNameSet = false
 			update.SuffixSet = false
 		}
+		if fieldBool(remote.Record.Fields, "name_presentation_override_conflict") {
+			update.DisplayNameOverrideSet = false
+		}
 		if wasLinked && fieldBool(remote.Record.Fields, "name_presentation") {
 			// Metadata reflects an earlier local export, not an independent
 			// Google annotation edit. Never resurrect locally cleared fields.
@@ -1343,7 +1348,8 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 			if local.DisplayNameOverride != nil && !fieldBool(remote.Record.Fields, "name_presentation_override_changed") {
 				update.DisplayNameOverrideSet = false
 			}
-			if local.DisplayNameOverride == nil && remoteModel.DisplayNameOverride != nil {
+			if local.DisplayNameOverride == nil && remoteModel.DisplayNameOverride != nil &&
+				!fieldBool(remote.Record.Fields, "name_presentation_override_changed") {
 				update.FirstNameSet = false
 				update.MiddleNamesSet = false
 				update.LastNameSet = false
@@ -2158,10 +2164,8 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 	fields["first_name"] = contactsync.FieldState{IsSet: name.GivenName != "", Value: name.GivenName, UpdatedAt: updatedAt}
 	middle := []string{}
 	if trimmed := strings.TrimSpace(name.MiddleName); trimmed != "" {
-		// Google's People API has only one middleName string, unlike our
-		// ordered middle_names array - split on whitespace so multiple local
-		// middle names (joined the same way on export, see toGooglePerson)
-		// survive a round trip instead of collapsing to just the first.
+		// Contacts without presentation metadata have only Google's single
+		// middleName string available, so split it into our ordered array.
 		middle = strings.Fields(trimmed)
 	}
 	fields["middle_names"] = contactsync.FieldState{IsSet: true, Value: middle, UpdatedAt: updatedAt}
@@ -2295,21 +2299,12 @@ func toProviderRecord(in googlePerson, resolver *groupResolver) contactsync.Prov
 
 func toGooglePerson(record contactsync.Record, etag string) (googlePerson, error) {
 	firstName := fieldString(record.Fields, "first_name")
-	middleNames := fieldStrings(record.Fields, "middle_names")
 	lastName := fieldString(record.Fields, "last_name")
 	org := fieldOrganization(record.Fields, "organization")
 	hasOrganizationName := org != nil && strings.TrimSpace(org.Name) != ""
 	hasPresentation := fieldString(record.Fields, "display_name_override") != "" || fieldString(record.Fields, "annotation") != ""
 	if firstName == "" && !hasOrganizationName && !hasPresentation {
 		firstName = "Unknown"
-	}
-	middleName := ""
-	if len(middleNames) > 0 {
-		// Google's People API has only one middleName string - join every
-		// local middle name into it (split back apart on import, see
-		// toProviderRecord) instead of exporting just the first and silently
-		// dropping the rest.
-		middleName = strings.Join(middleNames, " ")
 	}
 	phones := normalizeLabeledValues(fieldLabeledValues(record.Fields, "phone_numbers"), 10, 50)
 	phoneValues := make([]googlePhoneNumber, 0, len(phones))
@@ -2372,7 +2367,7 @@ func toGooglePerson(record contactsync.Record, etag string) (googlePerson, error
 		userDefined = append(userDefined, googleUserDefined{Key: pronounsUserDefinedKey, Value: pronouns})
 	}
 	name, metadata, err := exportNamePresentation(record.Fields, googleName{
-		GivenName: firstName, MiddleName: middleName, FamilyName: lastName, HonorificSuffix: suffix,
+		GivenName: firstName, FamilyName: lastName, HonorificSuffix: suffix,
 	})
 	if err != nil {
 		return googlePerson{}, err

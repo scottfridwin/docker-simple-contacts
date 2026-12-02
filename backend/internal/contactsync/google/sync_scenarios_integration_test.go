@@ -695,7 +695,8 @@ func TestScenario_BusinessContactsSync(t *testing.T) {
 		t.Fatalf("local export link: %v", err)
 	}
 	exported, ok := sc.server.get(link.RemoteID)
-	if !ok || len(exported.Names) != 0 || len(exported.Organizations) != 1 || exported.Organizations[0].Name != "Bob's Plumbing" {
+	if !ok || len(exported.Names) != 1 || exported.Names[0].GivenName != "Bob's Plumbing" ||
+		len(exported.Organizations) != 1 || exported.Organizations[0].Name != "Bob's Plumbing" {
 		t.Fatalf("exported business = %+v, exists=%v", exported, ok)
 	}
 	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
@@ -824,7 +825,7 @@ func TestScenario_NewContactInContacts(t *testing.T) {
 	if len(all) != 1 {
 		t.Fatalf("expected exactly 1 Google contact (no duplicate from the same-tick pull), got %d: %+v", len(all), all)
 	}
-	if all[0].Names[0].GivenName != "Ada" || all[0].Names[0].FamilyName != "Lovelace" {
+	if all[0].Names[0].GivenName != "Ada Lovelace" || all[0].Names[0].FamilyName != "" {
 		t.Errorf("unexpected exported contact: %+v", all[0])
 	}
 }
@@ -853,6 +854,23 @@ func TestScenario_ModifyInGoogle(t *testing.T) {
 	}
 	if len(updated.PhoneNumbers) != 1 || updated.PhoneNumbers[0].Value != "+1-555-0100" {
 		t.Errorf("expected the Google-side phone number to be applied locally, got %+v", updated.PhoneNumbers)
+	}
+}
+
+func TestScenario_GoogleDisplayNameEditWithoutExistingOverride(t *testing.T) {
+	sc := newScenario(t)
+	local, resourceName := sc.linked("Marie", "Curie")
+	sc.server.mutate(resourceName, time.Now().Add(time.Hour), func(p *googlePerson) {
+		p.Names[0].GivenName = "Madame Curie"
+	})
+
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	updated, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || updated.FirstName != "Marie" || updated.DisplayNameOverride == nil ||
+		*updated.DisplayNameOverride != "Madame Curie" || updated.DisplayName != "Madame Curie" {
+		t.Fatalf("Google display-name edit = %+v, err=%v", updated, err)
 	}
 }
 
@@ -1009,7 +1027,7 @@ func TestScenario_NamePresentationSyncAndRecovery(t *testing.T) {
 		t.Fatalf("exported contacts = %+v", all)
 	}
 	remote := all[0]
-	if name := remote.Names[0]; name.GivenName != "Johnny" || name.MiddleName != "Q" || name.FamilyName != "Doe" || name.HonorificSuffix != "Jr. (Neighbor)" {
+	if name := remote.Names[0]; name.GivenName != "Johnny Q Doe (Neighbor)" || name.MiddleName != "" || name.FamilyName != "" || name.HonorificSuffix != "" {
 		t.Fatalf("exported name = %+v", name)
 	}
 
@@ -1054,7 +1072,7 @@ func TestScenario_NamePresentationSyncAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	merged, err := sc.people.Get(sc.ctx, local.ID)
-	if err != nil || merged.FirstName != "John" || merged.Suffix == nil || *merged.Suffix != suffix || merged.DisplayNameOverride == nil || *merged.DisplayNameOverride != "Jonathan Q Doe" {
+	if err != nil || merged.FirstName != "John" || merged.Suffix == nil || *merged.Suffix != suffix || merged.DisplayNameOverride == nil || *merged.DisplayNameOverride != "Jonathan" {
 		t.Fatalf("Google-side edit = %+v: %v", merged, err)
 	}
 	acknowledged, ok := sc.server.get(remote.ResourceName)
@@ -1089,13 +1107,15 @@ func TestScenario_NamePresentationSyncAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleared, ok := sc.server.get(remote.ResourceName)
-	if !ok || cleared.Names[0].GivenName != "John" || cleared.Names[0].HonorificSuffix != "Jr." {
+	if !ok || cleared.Names[0].GivenName != "John Doe Jr." || cleared.Names[0].HonorificSuffix != "" {
 		t.Fatalf("cleared Google name = %+v", cleared)
 	}
-	for _, field := range cleared.UserDefined {
-		if isNamePresentationKey(field.Key) {
-			t.Fatalf("metadata remained after clearing: %+v", cleared.UserDefined)
-		}
+	clearedFields := toProviderRecord(cleared, nil).Record.Fields
+	if !fieldBool(clearedFields, "name_presentation") ||
+		fieldRawString(clearedFields, "display_name_override") != "" ||
+		fieldRawString(clearedFields, "annotation") != "" ||
+		fieldRawString(clearedFields, "suffix") != "Jr." {
+		t.Fatalf("canonical name metadata was not retained after clearing: %+v", clearedFields)
 	}
 }
 
@@ -1131,7 +1151,7 @@ func TestScenario_NamePresentationAcrossAccountsConverges(t *testing.T) {
 		t.Fatal(err)
 	}
 	merged, err := sc.people.Get(sc.ctx, local.ID)
-	if err != nil || merged.FirstName != "John" || merged.DisplayNameOverride == nil || *merged.DisplayNameOverride != "Jonathan Doe" {
+	if err != nil || merged.FirstName != "John" || merged.DisplayNameOverride == nil || *merged.DisplayNameOverride != "Jonathan" {
 		t.Fatalf("merged = %+v: %v", merged, err)
 	}
 	if err := adapterB.Sync(sc.ctx, *accountB, contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}); err != nil {
@@ -1847,7 +1867,7 @@ func TestScenario_NewInBothLocationsMatchesByExactName(t *testing.T) {
 
 	remoteCount := 0
 	for _, p := range sc.server.all() {
-		if len(p.Names) > 0 && p.Names[0].GivenName == "Jane" && p.Names[0].FamilyName == "Doe" {
+		if len(p.Names) > 0 && p.Names[0].GivenName == "Jane Doe" && p.Names[0].FamilyName == "" {
 			remoteCount++
 		}
 	}
@@ -1908,13 +1928,13 @@ func TestScenario_ConflictingEditsWholeRecordLastWriteWins(t *testing.T) {
 	sc := newScenario(t)
 	local, resourceName := sc.linked("Grace", "Hopper")
 
-	newLocalLast := "Hopperfield"
-	if _, verrs, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{LastName: &newLocalLast, LastNameSet: true}); err != nil || verrs.HasErrors() {
+	localNote := "Local edit"
+	if _, verrs, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Notes: &localNote, NotesSet: true}); err != nil || verrs.HasErrors() {
 		t.Fatalf("local update: verrs=%v err=%v", verrs, err)
 	}
 
 	sc.server.mutate(resourceName, time.Now().Add(time.Hour), func(p *googlePerson) {
-		p.Names[0].FamilyName = "Hoppersmith"
+		p.Biographies = []googleBiography{{Value: "Google edit", ContentType: "TEXT_PLAIN"}}
 	})
 
 	if err := sc.sync(contactsync.Job{}); err != nil {
@@ -1925,8 +1945,8 @@ func TestScenario_ConflictingEditsWholeRecordLastWriteWins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	if after.LastName != "Hoppersmith" {
-		t.Errorf("expected the newer (Google-side) edit to win the conflict, got last_name=%q", after.LastName)
+	if after.Notes == nil || *after.Notes != "Google edit" {
+		t.Errorf("expected the newer (Google-side) edit to win the conflict, got notes=%v", after.Notes)
 	}
 }
 
