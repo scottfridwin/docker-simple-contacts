@@ -2,6 +2,7 @@ const RESERVED_SYNC_FIELDS = new Set([
   'google_resource_name',
   '_google_updated_at',
   'contacts_local_id',
+  'contacts_sync_metadata',
   'contacts_pronouns',
   'Pronouns',
 ]);

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 const (
 	realNameUserDefinedPrefix             = person.ReservedGoogleNameFieldPrefix
+	syncMetadataUserDefinedKey            = person.ReservedGoogleSyncMetadataKey
 	realFirstNameUserDefinedKey           = realNameUserDefinedPrefix + "FirstName"
 	realMiddleNamesUserDefinedKey         = realNameUserDefinedPrefix + "MiddleNames"
 	realLastNameUserDefinedKey            = realNameUserDefinedPrefix + "LastName"
@@ -23,7 +25,15 @@ const (
 	realDisplayNameOverrideUserDefinedKey = realNameUserDefinedPrefix + "DisplayNameOverride"
 	realAnnotationUserDefinedKey          = realNameUserDefinedPrefix + "Annotation"
 	realExportedDisplayNameUserDefinedKey = realNameUserDefinedPrefix + "ExportedDisplayName"
+	realEmptyFieldsUserDefinedKey         = realNameUserDefinedPrefix + "EmptyFields"
 )
+
+type googleSyncMetadata struct {
+	Version             int      `json:"version"`
+	LocalID             string   `json:"local_id,omitempty"`
+	ExportedDisplayName *string  `json:"exported_display_name"`
+	EmptyFields         []string `json:"empty_fields"`
+}
 
 type namePresentation struct {
 	Version          int      `json:"version"`
@@ -45,6 +55,12 @@ func isNamePresentationKey(key string) bool {
 	key = strings.TrimSpace(key)
 	return strings.HasPrefix(key, namePresentationUserDefinedKey) ||
 		strings.HasPrefix(key, realNameUserDefinedPrefix)
+}
+
+func isNameSyncMetadataKey(key string) bool {
+	key = strings.TrimSpace(key)
+	return isNamePresentationKey(key) || key == syncMetadataUserDefinedKey ||
+		key == person.LegacyGoogleLocalIDKey
 }
 
 func isLegacyNamePresentationKey(key string) bool {
@@ -77,17 +93,159 @@ func encodeNamePresentation(fields map[string]contactsync.FieldState, exportedDi
 	if err != nil {
 		return nil, err
 	}
-	result := []googleUserDefined{
+	values := []googleUserDefined{
 		{Key: realFirstNameUserDefinedKey, Value: fieldRawString(fields, "first_name")},
 	}
-	result = append(result, middleNames...)
-	result = append(result,
+	values = append(values, middleNames...)
+	values = append(values,
 		googleUserDefined{Key: realLastNameUserDefinedKey, Value: fieldRawString(fields, "last_name")},
 		googleUserDefined{Key: realSuffixUserDefinedKey, Value: fieldRawString(fields, "suffix")},
 		googleUserDefined{Key: realDisplayNameOverrideUserDefinedKey, Value: fieldRawString(fields, "display_name_override")},
 		googleUserDefined{Key: realAnnotationUserDefinedKey, Value: fieldRawString(fields, "annotation")},
-		googleUserDefined{Key: realExportedDisplayNameUserDefinedKey, Value: exportedDisplayName},
 	)
+	result := make([]googleUserDefined, 0, len(values)+1)
+	emptyFields := make([]string, 0)
+	for _, field := range values {
+		if !strings.HasPrefix(field.Key, realMiddleNamesUserDefinedKey) && field.Value == "" {
+			emptyFields = append(emptyFields, strings.TrimPrefix(field.Key, realNameUserDefinedPrefix))
+			continue
+		}
+		result = append(result, field)
+	}
+	if exportedDisplayName == "" {
+		emptyFields = append(emptyFields, "ExportedDisplayName")
+	}
+	metadata := googleSyncMetadata{
+		Version:             1,
+		LocalID:             fieldRawString(fields, "local_id"),
+		ExportedDisplayName: &exportedDisplayName,
+		EmptyFields:         emptyFields,
+	}
+	encodedMetadata, err := json.Marshal(metadata)
+	if err != nil {
+		return nil, fmt.Errorf("encoding Google sync metadata: %w", err)
+	}
+	if len(encodedMetadata) > person.MaxStringValueLength {
+		return nil, fmt.Errorf("google sync metadata exceeds %d characters", person.MaxStringValueLength)
+	}
+	result = append(result, googleUserDefined{Key: syncMetadataUserDefinedKey, Value: string(encodedMetadata)})
+	return result, nil
+}
+
+func parseGoogleSyncMetadata(userDefined []googleUserDefined) (googleSyncMetadata, bool, bool) {
+	var metadata googleSyncMetadata
+	present := false
+	for _, field := range userDefined {
+		if strings.TrimSpace(field.Key) != syncMetadataUserDefinedKey {
+			continue
+		}
+		if present || len(field.Value) > person.MaxStringValueLength {
+			return googleSyncMetadata{}, true, false
+		}
+		present = true
+		if err := json.Unmarshal([]byte(field.Value), &metadata); err != nil {
+			return googleSyncMetadata{}, true, false
+		}
+	}
+	if !present {
+		return googleSyncMetadata{}, false, true
+	}
+	if metadata.Version != 1 || metadata.ExportedDisplayName == nil || metadata.EmptyFields == nil {
+		return googleSyncMetadata{}, true, false
+	}
+	seen := make(map[string]struct{}, len(metadata.EmptyFields))
+	for _, field := range metadata.EmptyFields {
+		if !validEmptyNameField(field) {
+			return googleSyncMetadata{}, true, false
+		}
+		if _, exists := seen[field]; exists {
+			return googleSyncMetadata{}, true, false
+		}
+		seen[field] = struct{}{}
+	}
+	_, exportedNameIsEmpty := seen["ExportedDisplayName"]
+	if (*metadata.ExportedDisplayName == "") != exportedNameIsEmpty {
+		return googleSyncMetadata{}, true, false
+	}
+	return metadata, true, true
+}
+
+func validEmptyNameField(field string) bool {
+	switch field {
+	case "FirstName", "LastName", "Suffix", "DisplayNameOverride", "Annotation", "ExportedDisplayName":
+		return true
+	default:
+		return false
+	}
+}
+
+func syncMetadataForImportedContact(userDefined []googleUserDefined, localID, currentDisplayName string) (googleUserDefined, error) {
+	metadata, present, valid := parseGoogleSyncMetadata(userDefined)
+	if present && !valid {
+		return googleUserDefined{}, fmt.Errorf("invalid Google sync metadata")
+	}
+	if !present {
+		exportedName := currentDisplayName
+		metadata = googleSyncMetadata{
+			Version:             1,
+			ExportedDisplayName: &exportedName,
+			EmptyFields:         make([]string, 0),
+		}
+		var legacyExportedName *string
+		var legacyEmptyFields []string
+		for _, field := range userDefined {
+			switch strings.TrimSpace(field.Key) {
+			case realExportedDisplayNameUserDefinedKey:
+				if legacyExportedName != nil {
+					return googleUserDefined{}, fmt.Errorf("duplicate legacy exported-name metadata")
+				}
+				value := field.Value
+				legacyExportedName = &value
+			case realEmptyFieldsUserDefinedKey:
+				if legacyEmptyFields != nil {
+					return googleUserDefined{}, fmt.Errorf("duplicate legacy empty-name metadata")
+				}
+				if err := json.Unmarshal([]byte(field.Value), &legacyEmptyFields); err != nil || legacyEmptyFields == nil {
+					return googleUserDefined{}, fmt.Errorf("invalid legacy empty-name metadata")
+				}
+			}
+		}
+		if legacyExportedName != nil {
+			metadata.ExportedDisplayName = legacyExportedName
+		}
+		if legacyEmptyFields != nil {
+			metadata.EmptyFields = legacyEmptyFields
+		}
+	}
+	for _, field := range userDefined {
+		key := strings.TrimSpace(field.Key)
+		if !strings.HasPrefix(key, realNameUserDefinedPrefix) ||
+			key == realMiddleNamesUserDefinedKey ||
+			key == realExportedDisplayNameUserDefinedKey ||
+			key == realEmptyFieldsUserDefinedKey || field.Value != "" {
+			continue
+		}
+		name := strings.TrimPrefix(key, realNameUserDefinedPrefix)
+		if validEmptyNameField(name) && !slices.Contains(metadata.EmptyFields, name) {
+			metadata.EmptyFields = append(metadata.EmptyFields, name)
+		}
+	}
+	if *metadata.ExportedDisplayName == "" && !slices.Contains(metadata.EmptyFields, "ExportedDisplayName") {
+		metadata.EmptyFields = append(metadata.EmptyFields, "ExportedDisplayName")
+	}
+	metadata.Version = 1
+	metadata.LocalID = localID
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		return googleUserDefined{}, fmt.Errorf("encoding Google sync metadata: %w", err)
+	}
+	if len(encoded) > person.MaxStringValueLength {
+		return googleUserDefined{}, fmt.Errorf("google sync metadata exceeds %d characters", person.MaxStringValueLength)
+	}
+	result := googleUserDefined{Key: syncMetadataUserDefinedKey, Value: string(encoded)}
+	if _, present, valid := parseGoogleSyncMetadata([]googleUserDefined{result}); !present || !valid {
+		return googleUserDefined{}, fmt.Errorf("invalid Google sync metadata for imported contact")
+	}
 	return result, nil
 }
 
@@ -148,10 +306,57 @@ func applyNamePresentation(in googlePerson, name googleName, fields map[string]c
 func applyReadableNamePresentation(in googlePerson, name googleName, fields map[string]contactsync.FieldState, updatedAt time.Time) {
 	values := make(map[string]string, 7)
 	middleChunks := make(map[int][]string)
-	invalid := false
+	syncMetadata, syncMetadataPresent, syncMetadataValid := parseGoogleSyncMetadata(in.UserDefined)
+	invalid := syncMetadataPresent && !syncMetadataValid
+	emptyFields := make(map[string]struct{})
+	emptyFieldsMarkerSeen := syncMetadataPresent && syncMetadataValid
+	if syncMetadataPresent && syncMetadataValid {
+		if *syncMetadata.ExportedDisplayName != "" {
+			values[realExportedDisplayNameUserDefinedKey] = *syncMetadata.ExportedDisplayName
+		}
+		for _, field := range syncMetadata.EmptyFields {
+			emptyFields[realNameUserDefinedPrefix+field] = struct{}{}
+		}
+	}
 	for _, entry := range in.UserDefined {
 		key := strings.TrimSpace(entry.Key)
 		if !strings.HasPrefix(key, realNameUserDefinedPrefix) {
+			continue
+		}
+		if key == realEmptyFieldsUserDefinedKey {
+			if syncMetadataPresent {
+				invalid = true
+				continue
+			}
+			if emptyFieldsMarkerSeen || len(entry.Value) > person.MaxStringValueLength {
+				invalid = true
+				continue
+			}
+			emptyFieldsMarkerSeen = true
+			var names []string
+			if err := json.Unmarshal([]byte(entry.Value), &names); err != nil || names == nil {
+				invalid = true
+				continue
+			}
+			for _, name := range names {
+				fieldKey := realNameUserDefinedPrefix + name
+				switch fieldKey {
+				case realFirstNameUserDefinedKey, realLastNameUserDefinedKey,
+					realSuffixUserDefinedKey, realDisplayNameOverrideUserDefinedKey,
+					realAnnotationUserDefinedKey, realExportedDisplayNameUserDefinedKey:
+				default:
+					invalid = true
+					continue
+				}
+				if _, exists := emptyFields[fieldKey]; exists {
+					invalid = true
+				}
+				emptyFields[fieldKey] = struct{}{}
+			}
+			continue
+		}
+		if key == realExportedDisplayNameUserDefinedKey && syncMetadataPresent {
+			invalid = true
 			continue
 		}
 		if key == realMiddleNamesUserDefinedKey || strings.HasPrefix(key, realMiddleNamesUserDefinedKey+"_") {
@@ -187,11 +392,28 @@ func applyReadableNamePresentation(in googlePerson, name googleName, fields map[
 		realSuffixUserDefinedKey, realDisplayNameOverrideUserDefinedKey,
 		realAnnotationUserDefinedKey, realExportedDisplayNameUserDefinedKey,
 	}
-	if len(values) != len(requiredKeys) || len(middleChunks) == 0 {
+	if len(middleChunks) == 0 {
 		invalid = true
 	}
+	allowedKeys := make(map[string]struct{}, len(requiredKeys))
 	for _, key := range requiredKeys {
-		if _, ok := values[key]; !ok {
+		allowedKeys[key] = struct{}{}
+		_, valuePresent := values[key]
+		_, declaredEmpty := emptyFields[key]
+		if emptyFieldsMarkerSeen && valuePresent == declaredEmpty {
+			invalid = true
+		} else if !emptyFieldsMarkerSeen && !valuePresent {
+			invalid = true
+		}
+		if emptyFieldsMarkerSeen && valuePresent && values[key] == "" {
+			invalid = true
+		}
+		if declaredEmpty {
+			values[key] = ""
+		}
+	}
+	for key := range values {
+		if _, ok := allowedKeys[key]; !ok {
 			invalid = true
 		}
 	}
@@ -438,19 +660,23 @@ func (a *Adapter) acknowledgeNamePresentation(ctx context.Context, session conta
 	}
 	metadata := make([]googleUserDefined, 0, len(desired.UserDefined))
 	for _, field := range desired.UserDefined {
-		if isNamePresentationKey(field.Key) {
+		if isNameSyncMetadataKey(field.Key) {
 			metadata = append(metadata, field)
 		}
 	}
 	userDefined := make([]googleUserDefined, 0, len(current.UserDefined)+len(metadata))
 	for _, field := range current.UserDefined {
-		if !isNamePresentationKey(field.Key) {
+		if !isNameSyncMetadataKey(field.Key) {
 			userDefined = append(userDefined, field)
 		}
 	}
 	userDefined = append(userDefined, metadata...)
+	contactMetadata, err := contactUpdateMetadata(current.Metadata)
+	if err != nil {
+		return err
+	}
 	updateFields := []string{"userDefined"}
-	payload := googlePerson{ETag: current.ETag, Metadata: current.Metadata, UserDefined: userDefined}
+	payload := googlePerson{ETag: current.ETag, Metadata: contactMetadata, UserDefined: userDefined}
 	if !sameGoogleName(name, selectName(desired.Names)) {
 		updateFields = append(updateFields, "names")
 		payload.Names = desired.Names

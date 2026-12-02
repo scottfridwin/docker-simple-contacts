@@ -181,7 +181,7 @@ func (h *syncAccountHandler) delete(w http.ResponseWriter, r *http.Request) {
 // what's changed since the last cursor) and re-running the full local
 // export pass - fully realigning the local and remote data instead of
 // relying on incremental change tracking, which can miss edge cases (see
-// e.g. the ambiguous/stale contacts_local_id tag scenarios).
+// e.g. ambiguous or stale remote local-ID metadata).
 func (h *syncAccountHandler) syncNow(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseSyncAccountID(w, r)
 	if !ok {

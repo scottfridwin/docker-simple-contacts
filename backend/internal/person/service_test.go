@@ -126,6 +126,7 @@ func TestReservedPresentationPrefixPreservesExistingFields(t *testing.T) {
 	for _, key := range []string{
 		ReservedNamePresentationPrefix + "_1", " " + ReservedNamePresentationPrefix,
 		ReservedGoogleNameFieldPrefix + "FirstName", ReservedGooglePronounsKey, LegacyGooglePronounsKey,
+		ReservedGoogleSyncMetadataKey, LegacyGoogleLocalIDKey,
 	} {
 		_, errs, err := svc.Create(ctx, CreateInput{FirstName: "John", CustomFields: map[string]any{key: "new"}})
 		if err != nil || len(errs) != 1 {
@@ -143,6 +144,7 @@ func TestReservedPresentationPrefixPreservesExistingFields(t *testing.T) {
 	for _, reservedKey := range []string{
 		key + "_new", ReservedGoogleNameFieldPrefix + "FirstName",
 		ReservedGooglePronounsKey, LegacyGooglePronounsKey,
+		ReservedGoogleSyncMetadataKey, LegacyGoogleLocalIDKey,
 	} {
 		_, errs, err = svc.Update(ctx, p.ID, UpdateInput{
 			CustomFieldsSet: true,
@@ -1031,8 +1033,8 @@ func TestServiceNotifyIncludesOwnerID(t *testing.T) {
 // TestServicePurgeExpiredNotifiesSync guards a real production gap: the
 // retention purge loop used to remove soft-deleted rows directly, without
 // ever notifying sync - so a purged contact's remote copy (if linked) was
-// never deleted, and its now-dangling contacts_local_id tag would make the
-// next pull recreate it locally as if it were brand new. Purge must notify
+// never deleted, and its now-dangling local-ID metadata would make the next
+// pull recreate it locally as if it were brand new. Purge must notify
 // exactly like an explicit HardDelete. The purge loop also has no
 // authenticated actor in ctx, so the notification must fall back to the
 // Person's own owner id rather than dropping owner scoping entirely (which

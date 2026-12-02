@@ -151,8 +151,9 @@ editing as a defensive/backward-compatible measure:
 - `google_resource_name` (legacy, no longer written)
 - `_google_updated_at` (never a Person field; derived from Google's own
   per-contact metadata)
-- `contacts_local_id` (never a Person field; a Google-side userDefined field
-  that stores our local person id on that specific remote contact)
+- `contacts_sync_metadata` (never a Person field; one Google-side userDefined
+  field containing the local Person id and opaque name-presentation state)
+- `contacts_local_id` (legacy import-only local Person id tag)
 
 UI guidance:
 - Do not expose `google_resource_name` as a generic editable custom field if
@@ -248,7 +249,8 @@ that exercises the real `Adapter.Sync()` against a real Postgres-backed
   just that record. Fixed: on that specific 404, `reconcileExisting`
   recreates the contact under a new resourceName instead, the same recovery
   already used for an unmapped tombstone.
-- **Exact-name matching**: a Google contact with no `contacts_local_id` tag
+- **Exact-name matching**: a Google contact with no local ID in
+  `contacts_sync_metadata` (or legacy `contacts_local_id`)
   now first tries an exact first+last name match against existing,
   not-yet-linked local contacts (`person.FindByExactName`) before creating a
   duplicate. Ambiguous (more than one match) or absent matches still fall
@@ -278,8 +280,11 @@ A contact's effective `display_name` is exported in Google's single writable
 empty. Google's native nickname and organization fields remain separate.
 Canonical first/last names, ordered middle names as readable JSON arrays
 (numbered fields only when needed to keep each value within 1024 characters),
-suffix, display-name override, annotation, and the exported-name baseline use
-readable `real_*` `userDefined` fields; pronouns use the readable `Pronouns` label.
+suffix, display-name override, and annotation use readable `real_*`
+`userDefined` fields. A single `contacts_sync_metadata` JSON field carries the
+version, `local_id`, `exported_display_name`, and `empty_fields` values; the
+legacy `contacts_local_id` field is read for existing contacts.
+Pronouns use the readable `Pronouns` label.
 Legacy chunked `contacts_name_presentation` versions 1 and 2 and the
 `contacts_pronouns` field remain readable and are replaced on the next write.
 With valid name fields, Google-side visible-name edits update the local

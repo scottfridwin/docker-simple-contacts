@@ -25,6 +25,7 @@ describe('validateKey', () => {
     expect(validateKey('Pronouns')).not.toBeNull();
     expect(validateKey(' Pronouns ')).not.toBeNull();
     expect(validateKey('contacts_local_id')).not.toBeNull();
+    expect(validateKey('contacts_sync_metadata')).not.toBeNull();
     expect(validateKey('contacts_name_presentation')).not.toBeNull();
     expect(validateKey('contacts_name_presentation_1')).not.toBeNull();
     expect(validateKey('contacts_name_presentation_23')).not.toBeNull();

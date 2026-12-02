@@ -1,6 +1,7 @@
 package google
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1231,14 +1232,38 @@ func TestReconcileRelationshipsKeepsCrossOwnerLink(t *testing.T) {
 
 func TestUpsertRecordPreservesUnspecifiedRelations(t *testing.T) {
 	var masks []string
+	var payloads []googlePerson
+	var payloadBodies []map[string]json.RawMessage
+	source := googleSource{ID: "contact-source", Type: "CONTACT", ETag: "source-etag", UpdateTime: "2026-01-02T03:04:05Z"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/contactGroups":
 			_, _ = w.Write([]byte(`{"contactGroups":[]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/people/1":
-			_, _ = w.Write([]byte(`{"resourceName":"people/1","etag":"etag"}`))
+			_ = json.NewEncoder(w).Encode(googlePerson{
+				ResourceName: "people/1",
+				ETag:         "etag",
+				Metadata:     googleMetadata{Sources: []googleSource{source}},
+			})
 		case r.Method == http.MethodPatch && r.URL.Path == "/people/1:updateContact":
 			masks = append(masks, r.URL.Query().Get("updatePersonFields"))
+			var body json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+				return
+			}
+			var payload googlePerson
+			if err := json.Unmarshal(body, &payload); err != nil {
+				t.Error(err)
+				return
+			}
+			payloads = append(payloads, payload)
+			var payloadBody map[string]json.RawMessage
+			if err := json.Unmarshal(body, &payloadBody); err != nil {
+				t.Error(err)
+				return
+			}
+			payloadBodies = append(payloadBodies, payloadBody)
 			_, _ = w.Write([]byte(`{"resourceName":"people/1","etag":"etag"}`))
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
@@ -1247,7 +1272,9 @@ func TestUpsertRecordPreservesUnspecifiedRelations(t *testing.T) {
 	}))
 	defer server.Close()
 	adapter := &Adapter{cfg: Config{PeopleBaseURL: server.URL}, http: http.DefaultClient, logger: slog.Default()}
-	record := contactsync.Record{ExternalID: "people/1", Fields: map[string]contactsync.FieldState{}}
+	record := contactsync.Record{ExternalID: "people/1", Fields: map[string]contactsync.FieldState{
+		"first_name": {IsSet: true, Value: "Ada"},
+	}}
 	session := contactsync.AuthSession{AccessToken: "token"}
 	if _, err := adapter.UpsertRecord(context.Background(), session, record); err != nil {
 		t.Fatal(err)
@@ -1258,6 +1285,47 @@ func TestUpsertRecordPreservesUnspecifiedRelations(t *testing.T) {
 	}
 	if len(masks) != 2 || strings.Contains(masks[0], "relations") || !strings.Contains(masks[1], "relations") {
 		t.Fatalf("update masks = %v", masks)
+	}
+	if len(payloads) != 2 {
+		t.Fatalf("got %d update payloads, want 2", len(payloads))
+	}
+	for _, payload := range payloads {
+		if len(payload.Metadata.Sources) != 1 ||
+			payload.Metadata.Sources[0] != (googleSource{ID: source.ID, Type: source.Type, ETag: source.ETag}) {
+			t.Fatalf("update metadata sources = %+v, want the current contact source", payload.Metadata.Sources)
+		}
+	}
+	for _, body := range payloadBodies {
+		var metadata map[string]json.RawMessage
+		if err := json.Unmarshal(body["metadata"], &metadata); err != nil {
+			t.Fatalf("decode metadata: %v", err)
+		}
+		if _, ok := metadata["deleted"]; ok {
+			t.Fatal("update payload includes output-only metadata.deleted")
+		}
+		var sources []map[string]json.RawMessage
+		if err := json.Unmarshal(metadata["sources"], &sources); err != nil {
+			t.Fatalf("decode metadata.sources: %v", err)
+		}
+		if len(sources) != 1 {
+			t.Fatalf("metadata.sources = %d entries, want 1", len(sources))
+		}
+		if _, ok := sources[0]["updateTime"]; ok {
+			t.Fatal("update payload includes output-only source.updateTime")
+		}
+		var names []map[string]json.RawMessage
+		if err := json.Unmarshal(body["names"], &names); err != nil {
+			t.Fatalf("decode names: %v", err)
+		}
+		if len(names) != 1 {
+			t.Fatalf("names = %d entries, want 1", len(names))
+		}
+		if _, ok := names[0]["displayName"]; ok {
+			t.Fatal("update payload includes output-only name.displayName")
+		}
+		if _, ok := names[0]["metadata"]; ok {
+			t.Fatal("update payload includes output-only name.metadata")
+		}
 	}
 }
 
@@ -1348,6 +1416,101 @@ func TestDoGivesUpAfterMaxAttemptsOn429(t *testing.T) {
 	}
 }
 
+func TestGoogleAPIOperationDoesNotExposeResourceNames(t *testing.T) {
+	tests := []struct {
+		method string
+		path   string
+		want   string
+	}{
+		{http.MethodGet, "/v1/contactGroups", "contactGroups.list"},
+		{http.MethodGet, "/v1/people/private-person-id", "people.get"},
+		{http.MethodPatch, "/v1/people/private-person-id:updateContact", "people.updateContact"},
+		{http.MethodPost, "/v1/contactGroups/private-group-id/members:modify", "contactGroups.members.modify"},
+		{http.MethodPost, "/v1/people:createContact", "people.createContact"},
+		{http.MethodGet, "/v1/unrecognized", "unknown"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.want, func(t *testing.T) {
+			got := googleAPIOperation(tt.method, tt.path)
+			if got != tt.want {
+				t.Fatalf("googleAPIOperation(%q, %q) = %q, want %q", tt.method, tt.path, got, tt.want)
+			}
+			if strings.Contains(got, "private-") {
+				t.Fatalf("operation %q contains a resource name", got)
+			}
+		})
+	}
+}
+
+func TestUpdateContactFailureLogsOnlyPayloadShape(t *testing.T) {
+	const resourceName = "people/1"
+	source := googleSource{ID: "private-source-id", Type: "CONTACT", ETag: "private-source-etag"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/contactGroups":
+			_, _ = w.Write([]byte(`{"contactGroups":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/"+resourceName:
+			_ = json.NewEncoder(w).Encode(googlePerson{
+				ResourceName: resourceName,
+				ETag:         "private-person-etag",
+				Metadata:     googleMetadata{Sources: []googleSource{source}},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/"+resourceName+":updateContact":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"invalid"}}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	var logOutput bytes.Buffer
+	adapter := &Adapter{
+		cfg:    Config{PeopleBaseURL: server.URL},
+		http:   http.DefaultClient,
+		logger: slog.New(slog.NewTextHandler(&logOutput, nil)),
+	}
+	record := contactsync.Record{
+		ExternalID: resourceName,
+		Fields: map[string]contactsync.FieldState{
+			"first_name": {IsSet: true, Value: "Private Given"},
+			"local_id":   {IsSet: true, Value: "private-local-id"},
+			"custom_fields": {
+				IsSet: true, Value: map[string]any{"PrivateKey": "PrivateValue"},
+			},
+			"relations": {IsSet: true, Value: []contactsync.LabeledValue{}},
+		},
+	}
+	if _, err := adapter.UpsertRecord(context.Background(), contactsync.AuthSession{AccessToken: "token"}, record); err == nil {
+		t.Fatal("expected updateContact failure")
+	}
+
+	logs := logOutput.String()
+	for _, expected := range []string{
+		"google contact update payload rejected",
+		"field_mask=names,nicknames,emailAddresses,phoneNumbers,addresses,organizations,biographies,birthdays,relations,userDefined",
+		"null_repeated_fields=[]",
+		"names_count=1",
+		"contact_source_count=1",
+		"contact_source_id_present=true",
+		"contact_source_etag_present=true",
+		"user_defined_empty_values=0",
+	} {
+		if !strings.Contains(logs, expected) {
+			t.Errorf("logs do not contain %q: %s", expected, logs)
+		}
+	}
+	for _, privateValue := range []string{
+		"Private Given", "PrivateKey", "PrivateValue", "private-local-id",
+		"private-source-id", "private-source-etag", "private-person-etag",
+	} {
+		if strings.Contains(logs, privateValue) {
+			t.Errorf("logs contain private payload value %q: %s", privateValue, logs)
+		}
+	}
+}
+
 // TestQuotaWindowResetWait guards a real production incident: Google's
 // per-minute "Critical read requests" quota error carries no Retry-After
 // header, only a window_start_time the quota is measured from - our own
@@ -1412,7 +1575,13 @@ func TestUpsertRecordRetriesOnceOnETagConflict(t *testing.T) {
 			getCalls++
 			etag := fmt.Sprintf("etag-%d", getCalls)
 			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(googlePerson{ResourceName: "people/1", ETag: etag})
+			_ = json.NewEncoder(w).Encode(googlePerson{
+				ResourceName: "people/1",
+				ETag:         etag,
+				Metadata: googleMetadata{Sources: []googleSource{{
+					ID: "contact-source", Type: "CONTACT", ETag: etag, UpdateTime: "2026-01-02T03:04:05Z",
+				}}},
+			})
 		case http.MethodPatch:
 			patchCalls++
 			if patchCalls == 1 {
@@ -1452,13 +1621,27 @@ func TestUpsertRecordRetriesOnceOnETagConflict(t *testing.T) {
 func TestTagImportedContactDoesNotRetryStaleFieldsOnConflict(t *testing.T) {
 	personID := uuid.New()
 	getCalls, patchCalls := 0, 0
+	source := googleSource{ID: "contact-source", Type: "CONTACT", ETag: "current-etag", UpdateTime: "2026-01-02T03:04:05Z"}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			getCalls++
-			_ = json.NewEncoder(w).Encode(googlePerson{ETag: "current-etag", UserDefined: []googleUserDefined{
-				{Key: "new-field", Value: "keep"}, {Key: localIDUserDefinedKey, Value: uuid.NewString()},
-			}})
+			_ = json.NewEncoder(w).Encode(googlePerson{
+				ETag:     "current-etag",
+				Metadata: googleMetadata{Sources: []googleSource{source}},
+				Names:    []googleName{{GivenName: "Jane Doe"}},
+				UserDefined: []googleUserDefined{
+					{Key: "new-field", Value: "keep"},
+					{Key: localIDUserDefinedKey, Value: uuid.NewString()},
+					{Key: realFirstNameUserDefinedKey, Value: "Jane"},
+					{Key: realMiddleNamesUserDefinedKey, Value: `[]`},
+					{Key: realLastNameUserDefinedKey, Value: "Doe"},
+					{Key: realSuffixUserDefinedKey, Value: ""},
+					{Key: realDisplayNameOverrideUserDefinedKey, Value: ""},
+					{Key: realAnnotationUserDefinedKey, Value: ""},
+					{Key: realExportedDisplayNameUserDefinedKey, Value: "Jane Doe"},
+				},
+			})
 		case http.MethodPatch:
 			patchCalls++
 			if r.URL.Query().Get("updatePersonFields") != "userDefined" {
@@ -1469,10 +1652,26 @@ func TestTagImportedContactDoesNotRetryStaleFieldsOnConflict(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			if payload.ETag != "current-etag" || len(payload.UserDefined) != 2 ||
+			if payload.ETag != "current-etag" || len(payload.Metadata.Sources) != 1 ||
+				payload.Metadata.Sources[0] != (googleSource{ID: source.ID, Type: source.Type, ETag: source.ETag}) ||
+				len(payload.UserDefined) != 5 ||
 				payload.UserDefined[0] != (googleUserDefined{Key: "new-field", Value: "keep"}) ||
-				payload.UserDefined[1] != (googleUserDefined{Key: localIDUserDefinedKey, Value: personID.String()}) {
+				payload.UserDefined[4].Key != syncMetadataUserDefinedKey {
 				t.Errorf("tag payload = %+v", payload)
+			} else {
+				metadata, present, valid := parseGoogleSyncMetadata(payload.UserDefined)
+				if !present || !valid || metadata.LocalID != personID.String() ||
+					metadata.ExportedDisplayName == nil || *metadata.ExportedDisplayName != "Jane Doe" ||
+					len(metadata.EmptyFields) != 3 || metadata.EmptyFields[0] != "Suffix" ||
+					metadata.EmptyFields[1] != "DisplayNameOverride" || metadata.EmptyFields[2] != "Annotation" {
+					t.Errorf("tag sync metadata = %+v", metadata)
+				}
+				for _, field := range payload.UserDefined {
+					if field.Key == localIDUserDefinedKey || field.Key == realEmptyFieldsUserDefinedKey ||
+						field.Key == realExportedDisplayNameUserDefinedKey || field.Value == "" {
+						t.Errorf("non-normalized imported metadata field: %+v", field)
+					}
+				}
 			}
 			http.Error(w, `{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"Request person.etag is different than the current person.etag."}}`, http.StatusBadRequest)
 		default:

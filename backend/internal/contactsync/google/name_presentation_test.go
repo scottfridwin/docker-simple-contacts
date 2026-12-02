@@ -132,12 +132,26 @@ func TestNamePresentationUsesReadableFieldsAndRejectsIncompleteData(t *testing.T
 		realFirstNameUserDefinedKey:           "John",
 		realMiddleNamesUserDefinedKey:         `["Anne Marie","Quincy"]`,
 		realLastNameUserDefinedKey:            "Smith",
-		realSuffixUserDefinedKey:              "",
 		realDisplayNameOverrideUserDefinedKey: override,
-		realAnnotationUserDefinedKey:          "",
-		realExportedDisplayNameUserDefinedKey: override,
 	}
+	syncMetadataFound := false
 	for _, field := range out.UserDefined {
+		if field.Value == "" {
+			t.Errorf("%s has an empty value", field.Key)
+		}
+		if field.Key == syncMetadataUserDefinedKey {
+			var metadata googleSyncMetadata
+			if err := json.Unmarshal([]byte(field.Value), &metadata); err != nil {
+				t.Fatalf("decode sync metadata: %v", err)
+			}
+			if metadata.Version != 1 || metadata.ExportedDisplayName == nil ||
+				*metadata.ExportedDisplayName != override ||
+				!reflect.DeepEqual(metadata.EmptyFields, []string{"Suffix", "Annotation"}) {
+				t.Fatalf("sync metadata = %+v", metadata)
+			}
+			syncMetadataFound = true
+			continue
+		}
 		if want, ok := expected[field.Key]; ok {
 			if field.Value != want {
 				t.Errorf("%s = %q, want %q", field.Key, field.Value, want)
@@ -151,6 +165,9 @@ func TestNamePresentationUsesReadableFieldsAndRejectsIncompleteData(t *testing.T
 	if len(expected) != 0 {
 		t.Fatalf("missing readable name fields: %+v", expected)
 	}
+	if !syncMetadataFound {
+		t.Fatal("missing combined Google sync metadata")
+	}
 	restored, _ := remoteToLocal(toProviderRecord(out, nil))
 	if !reflect.DeepEqual(restored.MiddleNames, middle) {
 		t.Fatalf("middle names = %#v", restored.MiddleNames)
@@ -163,6 +180,73 @@ func TestNamePresentationUsesReadableFieldsAndRejectsIncompleteData(t *testing.T
 	out.UserDefined = append(out.UserDefined, googleUserDefined{Key: realFirstNameUserDefinedKey, Value: "Other"})
 	if !fieldBool(toProviderRecord(out, nil).Record.Fields, "invalid_name_presentation") {
 		t.Fatal("duplicate readable name field was not rejected")
+	}
+}
+
+func TestCombinedSyncMetadataCarriesLocalIDAndOpaqueNameState(t *testing.T) {
+	localID := uuid.New()
+	out := mustGooglePerson(t, personToRecord(person.Person{
+		ID: localID, FirstName: "Jane", LastName: "Doe",
+	}, ""), "")
+
+	metadataCount := 0
+	for _, field := range out.UserDefined {
+		switch field.Key {
+		case syncMetadataUserDefinedKey:
+			metadataCount++
+		case realEmptyFieldsUserDefinedKey, realExportedDisplayNameUserDefinedKey, localIDUserDefinedKey:
+			t.Fatalf("opaque metadata emitted as a separate userDefined field: %+v", field)
+		}
+	}
+	if metadataCount != 1 {
+		t.Fatalf("combined metadata entries = %d, want one", metadataCount)
+	}
+
+	fields := toProviderRecord(out, nil).Record.Fields
+	if got := fieldString(fields, "local_id"); got != localID.String() {
+		t.Fatalf("local ID = %q, want %q", got, localID)
+	}
+	restored, _ := remoteToLocal(toProviderRecord(out, nil))
+	if restored.FirstName != "Jane" || restored.LastName != "Doe" {
+		t.Fatalf("canonical name fields were not restored: %+v", restored)
+	}
+}
+
+func TestInvalidCombinedSyncMetadataRejectsReadableNameFields(t *testing.T) {
+	out := mustGooglePerson(t, personToRecord(person.Person{FirstName: "Jane"}, ""), "")
+	out.UserDefined = append(out.UserDefined,
+		googleUserDefined{Key: syncMetadataUserDefinedKey, Value: `{"version":1}`},
+	)
+	fields := toProviderRecord(out, nil).Record.Fields
+	if !fieldBool(fields, "invalid_name_presentation") {
+		t.Fatal("incomplete sync metadata was not rejected")
+	}
+	if fieldString(fields, "local_id") != "" {
+		t.Fatal("invalid sync metadata supplied a local ID")
+	}
+}
+
+func TestPreviousReadableNameFieldsWithEmptyValuesRemainReadable(t *testing.T) {
+	out := googlePerson{
+		Names: []googleName{{GivenName: "John Smith"}},
+		UserDefined: []googleUserDefined{
+			{Key: realFirstNameUserDefinedKey, Value: "John"},
+			{Key: realMiddleNamesUserDefinedKey, Value: `[]`},
+			{Key: realLastNameUserDefinedKey, Value: "Smith"},
+			{Key: realSuffixUserDefinedKey, Value: ""},
+			{Key: realDisplayNameOverrideUserDefinedKey, Value: ""},
+			{Key: realAnnotationUserDefinedKey, Value: ""},
+			{Key: realExportedDisplayNameUserDefinedKey, Value: "John Smith"},
+		},
+	}
+	fields := toProviderRecord(out, nil).Record.Fields
+	if fieldBool(fields, "invalid_name_presentation") {
+		t.Fatal("previous readable name fields with empty values were rejected")
+	}
+	restored, _ := remoteToLocal(toProviderRecord(out, nil))
+	if restored.FirstName != "John" || restored.LastName != "Smith" ||
+		restored.Suffix != nil || restored.DisplayNameOverride != nil || restored.Annotation != nil {
+		t.Fatalf("previous readable fields restored incorrectly: %+v", restored)
 	}
 }
 
@@ -246,7 +330,14 @@ func TestNamePresentationAnnotationOnlyAndClearing(t *testing.T) {
 			metadataCount++
 		}
 	}
-	if out.Names[0].GivenName != "John Doe Jr." || out.Names[0].HonorificSuffix != "" || metadataCount != 7 {
+	syncMetadataCount := 0
+	for _, field := range out.UserDefined {
+		if field.Key == syncMetadataUserDefinedKey {
+			syncMetadataCount++
+		}
+	}
+	if out.Names[0].GivenName != "John Doe Jr." || out.Names[0].HonorificSuffix != "" ||
+		metadataCount != 4 || syncMetadataCount != 1 {
 		t.Fatalf("cleared annotation = %+v", out)
 	}
 }
