@@ -326,10 +326,13 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
 - Public homepage purpose page: `GET /` remains readable without authentication and
   explains what the app does (required for Google OAuth verification)
 - List defaults: page size 25 (max 100), default sort `last_name, first_name asc`,
-  filters `first_name`, `last_name`, and `favorite` (boolean). Each name filter
-  also matches substrings of `display_name_override`, case-insensitively;
-  the default sort still uses canonical names. Explicit `display_name` sorting
-  uses the effective presentation.
+  with a case-insensitive `search` across contact fields, including names,
+  emails, phone numbers, addresses, organization, notes, custom fields, and
+  labels. Search results include contacts owned by or shared with the current
+  account. The API also supports the `first_name`, `last_name`, and `favorite`
+  (boolean) filters; each name filter also matches `display_name_override`
+  case-insensitively. The default sort still uses canonical names.
+  Explicit `display_name` sorting uses the effective presentation.
 - The recycle bin lists soft-deleted contacts and supports restoring or permanently
   deleting them before the retention purge.
 - OpenAPI specification: [api/openapi.yaml](api/openapi.yaml) (validated in CI).

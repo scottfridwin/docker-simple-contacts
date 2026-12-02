@@ -78,6 +78,11 @@ func buildOrderBy(sortField string, desc bool) string {
 	return strings.Join(parts, ", ")
 }
 
+func literalSearchPattern(value string) string {
+	escaped := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(strings.TrimSpace(value))
+	return "%" + escaped + "%"
+}
+
 // Create inserts a new Person and returns the stored record.
 func (r *Repository) Create(ctx context.Context, p *Person) (*Person, error) {
 	normalizePersonSlices(p)
@@ -186,6 +191,17 @@ func (r *Repository) List(ctx context.Context, params ListParams) ([]Person, int
 		args = append(args, viewerID)
 		idx++
 		favoriteExpr = "CASE WHEN owner_id = $1 THEN is_favorite ELSE (SELECT ps.is_favorite FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $1) END"
+	}
+
+	if strings.TrimSpace(params.Search) != "" {
+		where = append(where, fmt.Sprintf(`concat_ws(' ',
+			first_name, middle_names::text, last_name, suffix, display_name,
+			nickname, pronouns, birthdate, emails::text, phone_numbers::text,
+			addresses::text, organization::text, notes, custom_fields::text,
+			labels::text, display_name_override, annotation
+		) ILIKE $%d ESCAPE '!'`, idx))
+		args = append(args, literalSearchPattern(params.Search))
+		idx++
 	}
 
 	if params.FirstName != "" {

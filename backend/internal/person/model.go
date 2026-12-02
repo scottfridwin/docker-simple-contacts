@@ -121,6 +121,7 @@ type ListParams struct {
 	PageSize  int
 	SortField string
 	SortDesc  bool
+	Search    string
 	FirstName string
 	LastName  string
 	Favorite  *bool

@@ -106,6 +106,7 @@ export interface ListPersonsParams {
   pageSize?: number;
   sort?: string;
   order?: 'asc' | 'desc';
+  search?: string;
   firstName?: string;
   lastName?: string;
   favorite?: boolean;
@@ -117,6 +118,7 @@ export function listPersons(params: ListPersonsParams = {}): Promise<PersonListR
   if (params.pageSize) query.set('page_size', String(params.pageSize));
   if (params.sort) query.set('sort', params.sort);
   if (params.order) query.set('order', params.order);
+  if (params.search) query.set('search', params.search);
   if (params.firstName) query.set('first_name', params.firstName);
   if (params.lastName) query.set('last_name', params.lastName);
   if (params.favorite !== undefined) query.set('favorite', String(params.favorite));

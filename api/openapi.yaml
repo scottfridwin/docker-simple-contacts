@@ -49,6 +49,10 @@ paths:
         - name: order
           in: query
           schema: { type: string, enum: [asc, desc], default: asc }
+        - name: search
+          in: query
+          description: Case-insensitive substring match across contact fields, including names, emails, phone numbers, addresses, organization, notes, custom fields, and labels. Results include contacts owned by or shared with the current account.
+          schema: { type: string }
         - name: first_name
           in: query
           description: Case-insensitive substring match against first_name or display_name_override.

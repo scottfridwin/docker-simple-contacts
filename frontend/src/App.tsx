@@ -127,7 +127,7 @@ export default function App() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [authenticationRequired, setAuthenticationRequired] = useState(false);
   const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
-  const [search, setSearch] = useState({ firstName: '', lastName: '' });
+  const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [showDeleted, setShowDeleted] = useState(false);
@@ -145,8 +145,7 @@ export default function App() {
         page,
         sort: 'last_name',
         order: 'asc',
-        firstName: search.firstName || undefined,
-        lastName: search.lastName || undefined,
+        search: search || undefined,
       });
       setPersons(res.data);
       setTotalPages(res.total_pages);
@@ -634,7 +633,7 @@ export default function App() {
               className="ghost btn-with-icon"
               onClick={() => {
                 setPage(1);
-                setSearch({ firstName: '', lastName: '' });
+                setSearch('');
                 setShowDeleted((v) => !v);
               }}
             >
@@ -835,26 +834,16 @@ export default function App() {
           {favoritesError && <p className="error">{favoritesError}</p>}
           <div className="list-controls">
             {!showDeleted && (
-              <>
-                <input
-                  aria-label="filter first name"
-                  placeholder="First name"
-                  value={search.firstName}
-                  onChange={(e) => {
-                    setPage(1);
-                    setSearch((s) => ({ ...s, firstName: e.target.value }));
-                  }}
-                />
-                <input
-                  aria-label="filter last name"
-                  placeholder="Last name"
-                  value={search.lastName}
-                  onChange={(e) => {
-                    setPage(1);
-                    setSearch((s) => ({ ...s, lastName: e.target.value }));
-                  }}
-                />
-              </>
+              <input
+                type="search"
+                aria-label="Search contacts"
+                placeholder="Search contacts"
+                value={search}
+                onChange={(e) => {
+                  setPage(1);
+                  setSearch(e.target.value);
+                }}
+              />
             )}
           </div>
           {!personsLoaded ? (

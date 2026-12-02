@@ -266,6 +266,7 @@ func parseListParams(r *http.Request) person.ListParams {
 		PageSize:  pageSize,
 		SortField: sortField,
 		SortDesc:  sortDesc,
+		Search:    q.Get("search"),
 		FirstName: q.Get("first_name"),
 		LastName:  q.Get("last_name"),
 		Favorite:  favorite,

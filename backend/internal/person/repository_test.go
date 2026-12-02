@@ -454,3 +454,9 @@ func TestBuildOrderBy(t *testing.T) {
 		}
 	}
 }
+
+func TestLiteralSearchPatternEscapesWildcards(t *testing.T) {
+	if got, want := literalSearchPattern("  50%_off!  "), "%50!%!_off!!%"; got != want {
+		t.Errorf("literalSearchPattern() = %q, want %q", got, want)
+	}
+}
