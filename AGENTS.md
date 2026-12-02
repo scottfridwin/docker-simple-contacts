@@ -32,6 +32,22 @@ the implementation-decisions file wins.
 3. [docs/design/03-implementation-decisions.md](docs/design/03-implementation-decisions.md) — final decisions (**overrides** the guide on conflict).
 4. [docs/design/04-sync-framework.md](docs/design/04-sync-framework.md) — sync architecture and Google baseline behavior.
 
+## Guiding principles for agents
+
+- **Canonical data integrity:** Store each value in the local `Person` field
+  that accurately describes its meaning. Do not overload a field because its
+  current rendering is convenient; for example, an annotation is not a suffix.
+  Keep canonical values separate from presentation fields and provider-specific
+  projections. When an external schema forces a workaround, confine it to the
+  adapter mapping and preserve metadata for reversal where possible; document
+  any unavoidable information loss.
+- **Two-way sync consistency:** For every synchronized field, verify both
+  directions and test a local-to-provider-to-local round trip. Preserve values
+  when the provider omits fields or has a different schema. If a provider
+  limitation makes a round trip ambiguous or lossy, document that limitation
+  and add a regression test for the chosen behavior rather than claiming exact
+  preservation.
+
 ## Repository layout
 
 ```
@@ -55,10 +71,13 @@ docs/design/            authoritative design documents
 
 ## Non-negotiable decisions (v1)
 
-- **Person fields**: `id` (UUID); either `first_name` or `organization.name` is required;
-  `last_name` is optional;
-  `middle_names` (ordered string array), `display_name` (always derived from name
-  parts or organization name for a business — not settable), `nickname`, `pronouns`, `birthdate` (ISO-8601 date string,
+- **Person fields**: `id` (UUID); either `first_name` or `organization.name` is
+  required; `last_name` is optional; `middle_names` (ordered string array);
+  `suffix` (optional name suffix); `display_name_override` and `annotation`
+  (optional nullable presentation fields, each up to 255 UTF-8 bytes);
+  `display_name` (effective presentation derived from canonical name parts or
+  organization name, with any override, suffix, and annotation applied — not
+  settable); `nickname`, `pronouns`, `birthdate` (ISO-8601 date string,
   YYYY-MM-DD), `emails` (ordered array of labeled entries, max 10:
   `{label, value}`, value must be a valid email address ≤ 254 chars),
   `phone_numbers` (ordered array of labeled entries, max 10: `{label, value}`,
@@ -100,7 +119,12 @@ docs/design/            authoritative design documents
 - **Delete**: soft delete (recycle bin); a background job purges rows soft-deleted
   more than `PURGE_AFTER_DAYS` (default 30) ago.
 - **List**: page size 25 (max 100); default sort `last_name, first_name asc`;
-  filters `first_name`, `last_name`, `favorite`.
+  API filters `first_name`, `last_name`, `favorite`, and case-insensitive
+  substring `search` across searchable contact fields (names, emails, phones,
+  addresses, organization, notes, custom-field keys/values, and labels).
+  Search remains account-scoped and includes contacts shared with the current
+  account. The main UI uses one broad search; the always-visible Favorites
+  section is fetched separately.
 - **Favorites**: `Person.is_favorite` (boolean) is scoped to the viewer:
   the owner uses `persons.is_favorite`, and each share recipient uses
   `person_shares.is_favorite`. Existing owner favorites are preserved on
@@ -142,7 +166,8 @@ docs/design/            authoritative design documents
   name only. `sync_accounts.display_name` (the connected email) is for UI
   labeling only, never for identity matching.
 - **Sync UX rules**: keep sync metadata keys (`google_resource_name`
-  (legacy), `_google_updated_at`, `contacts_local_id`, `contacts_pronouns`)
+  (legacy), `_google_updated_at`, `contacts_local_id`, `contacts_pronouns`,
+  and the `contacts_name_presentation` prefix)
   reserved for system use; do not expose them as generic editable custom
   fields in list/detail UI. New Google syncs track remote record ids per
   account via the `sync_record_links` table, not `Person.custom_fields`.
@@ -156,6 +181,16 @@ docs/design/            authoritative design documents
   `userDefined` authoritatively from `custom_fields` plus the reserved
   `contacts_local_id` tag on every write (no longer merges with whatever was
   there before).
+- **Google name presentation:** `suffix`, `annotation`, and canonical name
+  parts remain distinct local values. When `display_name_override` is present,
+  the Google adapter projects it into Google name parts and encodes the real
+  suffix plus annotation in `honorificSuffix`; reserved chunked
+  `contacts_name_presentation` metadata preserves the canonical name and
+  projection. With valid metadata, imported Google name edits update the
+  override without replacing canonical names. If metadata is missing or
+  invalid for a linked contact, preserve the existing local name and log the
+  problem. A Google-side suffix edit is ambiguous when this metadata is
+  present, so preserve the local suffix and annotation and log the ambiguity.
 - **Sync robustness**: a single record failing to merge/export is logged
   and skipped, not treated as fatal for the whole pull/export - and the
   cursor returned reflects whatever progress was actually made, never a

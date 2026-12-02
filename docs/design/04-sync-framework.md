@@ -47,8 +47,11 @@ The first iteration should not require:
   accounts of the *same* provider are supported)
 - background queue retries beyond simple retryable failures
 - webhook/push sync from providers
-- group, photo, label, or relationship sync
-- shared contact books
+- contact photos
+- general provider contact-group synchronization; Google contact groups are
+  used only to represent local labels
+- shared provider contact books (individual Person sharing between application
+  accounts is supported; this is not a shared Google address book)
 - perfect field-level three-way merges for every data type
 - offline sync queues
 
