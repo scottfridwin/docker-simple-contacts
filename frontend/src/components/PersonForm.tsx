@@ -388,6 +388,11 @@ export function PersonForm({
         {combinedErrors.first_name && <span className="error">{combinedErrors.first_name}</span>}
       </div>
 
+      <div className="field">
+        <label htmlFor="org_name">Company</label>
+        <input id="org_name" value={orgName} onChange={(e) => setOrgName(e.target.value)} />
+      </div>
+
       <StringListField
         label="Middle names"
         values={middleNames}
@@ -466,10 +471,6 @@ export function PersonForm({
 
       <fieldset className="organization-field">
         <legend>Organization</legend>
-        <div className="field">
-          <label htmlFor="org_name">Company</label>
-          <input id="org_name" value={orgName} onChange={(e) => setOrgName(e.target.value)} />
-        </div>
         <div className="field">
           <label htmlFor="org_title">Title</label>
           <input id="org_title" value={orgTitle} onChange={(e) => setOrgTitle(e.target.value)} />

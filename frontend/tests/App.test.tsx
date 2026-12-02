@@ -247,6 +247,48 @@ describe('App sync integration', () => {
     );
   });
 
+  it('creates and displays a company-only contact from the app form', async () => {
+    const company = {
+      id: 'business1',
+      first_name: '',
+      middle_names: [],
+      last_name: '',
+      display_name: "Bob's Plumbing",
+      organization: { name: "Bob's Plumbing", title: '', department: '' },
+      emails: [],
+      phone_numbers: [],
+      addresses: [],
+      custom_fields: {},
+      labels: [],
+      is_favorite: false,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    mocks.createPerson.mockResolvedValue(company);
+    mocks.listPersons.mockImplementation((params?: { favorite?: boolean }) =>
+      Promise.resolve(
+        params?.favorite
+          ? { data: [], page: 1, page_size: 25, total: 0, total_pages: 0 }
+          : { data: [company], page: 1, page_size: 25, total: 1, total_pages: 1 },
+      ),
+    );
+
+    render(<App />);
+    await userEvent.click(await screen.findByRole('button', { name: /add contact/i }));
+    await userEvent.type(screen.getByLabelText('Company'), "Bob's Plumbing");
+    await userEvent.click(screen.getByRole('button', { name: /^save$/i }));
+
+    await waitFor(() => expect(mocks.createPerson).toHaveBeenCalledTimes(1));
+    expect(mocks.createPerson.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        first_name: '',
+        last_name: '',
+        organization: { name: "Bob's Plumbing", title: '', department: '' },
+      }),
+    );
+    expect(await screen.findByText("Bob's Plumbing")).toBeInTheDocument();
+  });
+
   it('clears suffix, display name, and annotation when their edit fields are emptied', async () => {
     const person = {
       id: 'p1',

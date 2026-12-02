@@ -27,3 +27,14 @@ test('create and edit a contact', async ({ page }) => {
 
   await expect(page.locator('.person-item', { hasText: `${firstName} Edited` })).toBeVisible();
 });
+
+test('create a company-only contact', async ({ page }) => {
+  const company = `Business${Date.now()}`;
+
+  await page.goto('/');
+  await page.getByRole('button', { name: /add contact/i }).click();
+  await page.getByLabel('Company').fill(company);
+  await page.getByRole('button', { name: /^save$/i }).click();
+
+  await expect(page.locator('.person-item', { hasText: company })).toBeVisible();
+});
