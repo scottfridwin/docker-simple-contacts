@@ -213,8 +213,9 @@ A `Person` has:
 - `organization` (optional single object: `{name, title, department}`)
 - `notes` (optional free-text string, max 4096 chars)
 - `custom_fields` (JSONB map). New keys beginning with
-  `contacts_name_presentation` are reserved for Google sync metadata;
-  existing colliding local keys are preserved.
+  `contacts_name_presentation` or `real_`, plus the exact keys `Pronouns` and
+  `contacts_pronouns`, are reserved for Google sync system fields; existing
+  colliding local keys are preserved but cannot be exported.
 - `labels` (optional array of freeform tag strings, max 25, 64 chars each -
   a CATEGORIES/tag-style feature, not a shared/renameable entity) - syncs
   bidirectionally with Google Contacts as contact group ("Label")
@@ -360,10 +361,13 @@ Google callback behavior:
 Google receives the effective `display_name` in its writable `givenName`
 component; `middleName`, `familyName`, and `honorificSuffix` are left empty.
 Google's native nickname and organization fields remain separately synced.
-Version 2 chunked `userDefined` metadata under the reserved
-`contacts_name_presentation` prefix preserves canonical name parts, suffix,
-nickname, organization name, override, annotation, and the exported
-projection. Version 1 metadata remains readable. Google-side visible-name
+Readable `real_*` user-defined fields preserve canonical first/last names,
+ordered middle names as JSON arrays (numbered fields only when needed to keep
+each value within 1024 characters), suffix, display-name override, annotation,
+and the exported-name baseline. Nickname and organization remain
+in Google's native fields; pronouns use the `Pronouns` label. Legacy chunked
+`contacts_name_presentation` versions 1 and 2 and `contacts_pronouns` entries
+remain readable and are replaced on the next write. Google-side visible-name
 edits update the local Display Name override while retaining canonical names
 and annotation. Successful imports acknowledge the edit and restore the
 projection so later pulls do not replay it over a newer local override.
@@ -372,13 +376,14 @@ The display-name migration recomputes existing persisted names and clears all
 Google sync cursors, causing each account's next sync to re-export the new
 projection.
 
-If that metadata is missing or invalid, a linked contact's existing local name
-is preserved and the problem is logged. Canonical-name recovery from Google
-alone is impossible without the metadata. Google-side suffix edits with
+If the readable fields or legacy metadata are missing or invalid, a linked
+contact's existing local name is preserved and the problem is logged.
+Canonical-name recovery from Google alone is impossible without those fields.
+Google-side suffix edits with
 presentation metadata are ambiguous: the local suffix and annotation are
 preserved and the ambiguity is logged. Existing local custom fields colliding
-with the reserved prefix are retained, but Google export fails explicitly
-until those fields are removed via the API.
+with reserved names are retained, but Google export fails explicitly until
+those fields are removed via the API.
 
 ### Diagnosing Google sync issues
 

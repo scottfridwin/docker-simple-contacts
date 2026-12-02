@@ -276,17 +276,19 @@ that exercises the real `Adapter.Sync()` against a real Postgres-backed
 A contact's effective `display_name` is exported in Google's single writable
 `givenName` component; `middleName`, `familyName`, and `honorificSuffix` are
 empty. Google's native nickname and organization fields remain separate.
-Version 2 chunked `userDefined` metadata using the reserved
-`contacts_name_presentation` prefix preserves canonical first, middle, and
-last names, suffix, nickname, organization name, override, annotation, and
-the exported projection. Version 1 metadata remains readable. With valid
-metadata, Google-side visible-name edits update the local override without
-changing canonical names or annotation. A successful import acknowledges the
-edit and restores the current projection, so later pulls do not replay an
-already-imported edit over a newer local override. If the remote parenthesized
-annotation changes, retain the local annotation and log the ambiguity.
-Google-side suffix-component edits are ambiguous: retain the local suffix and
-annotation and log the ambiguity.
+Canonical first/last names, ordered middle names as readable JSON arrays
+(numbered fields only when needed to keep each value within 1024 characters),
+suffix, display-name override, annotation, and the exported-name baseline use
+readable `real_*` `userDefined` fields; pronouns use the readable `Pronouns` label.
+Legacy chunked `contacts_name_presentation` versions 1 and 2 and the
+`contacts_pronouns` field remain readable and are replaced on the next write.
+With valid name fields, Google-side visible-name edits update the local
+override without changing canonical names or annotation. A successful import
+acknowledges the edit and restores the current projection, so later pulls do
+not replay an already-imported edit over a newer local override. If the remote
+parenthesized annotation changes, retain the local annotation and log the
+ambiguity. Google-side suffix-component edits are ambiguous: retain the local
+suffix and annotation and log the ambiguity.
 
 Migration `000023_display_name_projection` recomputes persisted display names
 and clears all Google account cursors. Each account's next sync re-exports its

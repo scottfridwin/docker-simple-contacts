@@ -123,23 +123,34 @@ func TestReservedPresentationPrefixPreservesExistingFields(t *testing.T) {
 	ctx := context.Background()
 	store := newMemStore()
 	svc := NewService(store)
+	for _, key := range []string{
+		ReservedNamePresentationPrefix + "_1", " " + ReservedNamePresentationPrefix,
+		ReservedGoogleNameFieldPrefix + "FirstName", ReservedGooglePronounsKey, LegacyGooglePronounsKey,
+	} {
+		_, errs, err := svc.Create(ctx, CreateInput{FirstName: "John", CustomFields: map[string]any{key: "new"}})
+		if err != nil || len(errs) != 1 {
+			t.Fatalf("create reserved key %q: %v %v", key, errs, err)
+		}
+	}
 	key := ReservedNamePresentationPrefix + "_1"
-	_, errs, err := svc.Create(ctx, CreateInput{FirstName: "John", CustomFields: map[string]any{key: "new"}})
-	if err != nil || len(errs) != 1 {
-		t.Fatalf("create reserved key: %v %v", errs, err)
-	}
-	_, errs, err = svc.Create(ctx, CreateInput{FirstName: "John", CustomFields: map[string]any{" " + key: "new"}})
-	if err != nil || len(errs) != 1 {
-		t.Fatalf("create whitespace-prefixed reserved key: %v %v", errs, err)
-	}
+	var errs ValidationErrors
+	var err error
 	p, _ := store.Create(ctx, &Person{FirstName: "John", DisplayName: "John", CustomFields: map[string]any{key: "legacy"}})
 	p, errs, err = svc.Update(ctx, p.ID, UpdateInput{CustomFieldsSet: true, CustomFields: map[string]any{key: "legacy", "ordinary": "value"}})
 	if err != nil || errs.HasErrors() || p.CustomFields[key] != "legacy" {
 		t.Fatalf("preserve legacy key: %+v %v %v", p, errs, err)
 	}
-	_, errs, err = svc.Update(ctx, p.ID, UpdateInput{CustomFieldsSet: true, CustomFields: map[string]any{key: "legacy", key + "_new": "new"}})
-	if err != nil || len(errs) != 1 {
-		t.Fatalf("new reserved key: %v %v", errs, err)
+	for _, reservedKey := range []string{
+		key + "_new", ReservedGoogleNameFieldPrefix + "FirstName",
+		ReservedGooglePronounsKey, LegacyGooglePronounsKey,
+	} {
+		_, errs, err = svc.Update(ctx, p.ID, UpdateInput{
+			CustomFieldsSet: true,
+			CustomFields:    map[string]any{key: "legacy", reservedKey: "new"},
+		})
+		if err != nil || len(errs) != 1 {
+			t.Fatalf("new reserved key %q: %v %v", reservedKey, errs, err)
+		}
 	}
 }
 

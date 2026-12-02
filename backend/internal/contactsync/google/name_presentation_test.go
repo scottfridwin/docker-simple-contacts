@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -123,31 +124,100 @@ func TestLegacyNamePresentationMetadataRemainsReadable(t *testing.T) {
 	}
 }
 
-func TestNamePresentationChunksAndInvalidMetadata(t *testing.T) {
+func TestNamePresentationUsesReadableFieldsAndRejectsIncompleteData(t *testing.T) {
 	override := "John Smith"
-	middle := []string{strings.Repeat("a", 250), strings.Repeat("b", 250), strings.Repeat("c", 250)}
+	middle := []string{"Anne Marie", "Quincy"}
 	out := mustGooglePerson(t, personToRecord(person.Person{FirstName: "John", LastName: "Smith", MiddleNames: middle, DisplayNameOverride: &override}, ""), "")
-	if len(out.UserDefined) < 2 {
-		t.Fatalf("metadata was not split: %+v", out.UserDefined)
+	expected := map[string]string{
+		realFirstNameUserDefinedKey:           "John",
+		realMiddleNamesUserDefinedKey:         `["Anne Marie","Quincy"]`,
+		realLastNameUserDefinedKey:            "Smith",
+		realSuffixUserDefinedKey:              "",
+		realDisplayNameOverrideUserDefinedKey: override,
+		realAnnotationUserDefinedKey:          "",
+		realExportedDisplayNameUserDefinedKey: override,
 	}
 	for _, field := range out.UserDefined {
-		if len(field.Value) > 1024 {
-			t.Fatalf("Google field exceeds limit: %d", len(field.Value))
+		if want, ok := expected[field.Key]; ok {
+			if field.Value != want {
+				t.Errorf("%s = %q, want %q", field.Key, field.Value, want)
+			}
+			delete(expected, field.Key)
+		} else if strings.HasPrefix(field.Key, realNameUserDefinedPrefix) ||
+			strings.HasPrefix(field.Key, namePresentationUserDefinedKey) {
+			t.Errorf("unexpected reserved name field %q", field.Key)
 		}
+	}
+	if len(expected) != 0 {
+		t.Fatalf("missing readable name fields: %+v", expected)
 	}
 	restored, _ := remoteToLocal(toProviderRecord(out, nil))
 	if !reflect.DeepEqual(restored.MiddleNames, middle) {
 		t.Fatalf("middle names = %#v", restored.MiddleNames)
 	}
-	out.UserDefined = out.UserDefined[:len(out.UserDefined)-1]
+	out.UserDefined = removeGoogleUserDefinedKey(out.UserDefined, realMiddleNamesUserDefinedKey)
 	fields := toProviderRecord(out, nil).Record.Fields
 	if !fieldBool(fields, "invalid_name_presentation") {
-		t.Fatal("missing chunk was not rejected")
+		t.Fatal("missing readable name field was not rejected")
 	}
-	out.UserDefined = append(out.UserDefined, out.UserDefined[len(out.UserDefined)-1])
+	out.UserDefined = append(out.UserDefined, googleUserDefined{Key: realFirstNameUserDefinedKey, Value: "Other"})
 	if !fieldBool(toProviderRecord(out, nil).Record.Fields, "invalid_name_presentation") {
-		t.Fatal("duplicate chunk was not rejected")
+		t.Fatal("duplicate readable name field was not rejected")
 	}
+}
+
+func TestLongMiddleNamesUseReadableJSONChunks(t *testing.T) {
+	middleNames := make([]string, person.MaxMiddleNames)
+	for i := range middleNames {
+		middleNames[i] = strings.Repeat(string(rune('A'+i)), person.MaxNameLength)
+	}
+	out := mustGooglePerson(t, personToRecord(person.Person{
+		FirstName: "Ada", MiddleNames: middleNames,
+	}, ""), "")
+	var fields []googleUserDefined
+	for _, field := range out.UserDefined {
+		if field.Key == realMiddleNamesUserDefinedKey || strings.HasPrefix(field.Key, realMiddleNamesUserDefinedKey+"_") {
+			fields = append(fields, field)
+		}
+	}
+	if len(fields) < 2 {
+		t.Fatal("expected long middle names to use multiple readable fields")
+	}
+	var restoredNames []string
+	for i, field := range fields {
+		expectedKey := realMiddleNamesUserDefinedKey
+		if i > 0 {
+			expectedKey += "_" + strconv.Itoa(i)
+		}
+		if field.Key != expectedKey {
+			t.Fatalf("middle-name field %d = %q, want %q", i, field.Key, expectedKey)
+		}
+		if len(field.Value) > person.MaxStringValueLength {
+			t.Fatalf("middle-name field %q exceeds limit: %d", field.Key, len(field.Value))
+		}
+		var chunk []string
+		if err := json.Unmarshal([]byte(field.Value), &chunk); err != nil {
+			t.Fatalf("decode middle-name field %q: %v", field.Key, err)
+		}
+		restoredNames = append(restoredNames, chunk...)
+	}
+	if !reflect.DeepEqual(restoredNames, middleNames) {
+		t.Fatalf("middle-name chunks = %#v, want %#v", restoredNames, middleNames)
+	}
+	restored, _ := remoteToLocal(toProviderRecord(out, nil))
+	if !reflect.DeepEqual(restored.MiddleNames, middleNames) {
+		t.Fatalf("round-tripped middle names = %#v", restored.MiddleNames)
+	}
+}
+
+func removeGoogleUserDefinedKey(fields []googleUserDefined, key string) []googleUserDefined {
+	filtered := fields[:0]
+	for _, field := range fields {
+		if field.Key != key {
+			filtered = append(filtered, field)
+		}
+	}
+	return filtered
 }
 
 func TestNamePresentationAnnotationOnlyAndClearing(t *testing.T) {
@@ -172,11 +242,11 @@ func TestNamePresentationAnnotationOnlyAndClearing(t *testing.T) {
 	out = mustGooglePerson(t, personToRecord(p, ""), "")
 	metadataCount := 0
 	for _, field := range out.UserDefined {
-		if field.Key == namePresentationUserDefinedKey {
+		if isNamePresentationKey(field.Key) {
 			metadataCount++
 		}
 	}
-	if out.Names[0].GivenName != "John Doe Jr." || out.Names[0].HonorificSuffix != "" || metadataCount != 1 {
+	if out.Names[0].GivenName != "John Doe Jr." || out.Names[0].HonorificSuffix != "" || metadataCount != 7 {
 		t.Fatalf("cleared annotation = %+v", out)
 	}
 }
@@ -243,7 +313,10 @@ func TestMissingNameMetadataPreservesLinkedLocalName(t *testing.T) {
 }
 
 func TestReservedNameMetadataCollisionFailsExport(t *testing.T) {
-	for _, key := range []string{"contacts_name_presentation_1", " contacts_name_presentation"} {
+	for _, key := range []string{
+		"contacts_name_presentation_1", " contacts_name_presentation",
+		"real_Custom", "Pronouns", "contacts_pronouns",
+	} {
 		record := personToRecord(person.Person{FirstName: "Ada", CustomFields: map[string]any{key: "user data"}}, "")
 		if _, err := toGooglePerson(record, ""); err == nil {
 			t.Fatalf("expected collision error for %q", key)

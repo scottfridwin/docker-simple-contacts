@@ -421,7 +421,7 @@ func TestSuffixRoundTripsThroughGoogleAndClearsOnRemoteUpdate(t *testing.T) {
 
 // TestPronounsRoundTripsViaReservedCustomField guards the pronouns sync
 // feature: since the People API has no native pronouns concept, pronouns
-// round-trip through a reserved userDefined entry (contacts_pronouns)
+// round-trip through a reserved userDefined entry (Pronouns)
 // instead - it must not leak into the user's own custom_fields, and it must
 // be included in fieldAwareUpdate so an edit made directly in Google reaches
 // the local copy on a later sync too.
@@ -441,8 +441,8 @@ func TestPronounsRoundTripsViaReservedCustomField(t *testing.T) {
 		if item.Key == pronounsUserDefinedKey {
 			got = item.Value
 		}
-		if item.Key == "pronouns" {
-			t.Fatalf("pronouns must use the reserved key %q, not the literal %q", pronounsUserDefinedKey, item.Key)
+		if item.Key == legacyPronounsUserDefinedKey || item.Key == "pronouns" {
+			t.Fatalf("new exports must use the readable key %q, not %q", pronounsUserDefinedKey, item.Key)
 		}
 	}
 	if got != pronouns {
@@ -470,6 +470,15 @@ func TestPronounsRoundTripsViaReservedCustomField(t *testing.T) {
 	update := fieldAwareUpdate(imported.Record.Fields, create)
 	if !update.PronounsSet || update.Pronouns == nil || *update.Pronouns != pronouns {
 		t.Fatalf("fieldAwareUpdate Pronouns = %v (set=%v), want %q", update.Pronouns, update.PronounsSet, pronouns)
+	}
+}
+
+func TestLegacyPronounsUserDefinedKeyRemainsReadable(t *testing.T) {
+	imported := toProviderRecord(googlePerson{
+		UserDefined: []googleUserDefined{{Key: legacyPronounsUserDefinedKey, Value: "they/them"}},
+	}, nil)
+	if got := fieldString(imported.Record.Fields, "pronouns"); got != "they/them" {
+		t.Fatalf("legacy pronouns = %q, want %q", got, "they/them")
 	}
 }
 

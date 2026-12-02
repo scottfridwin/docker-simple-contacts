@@ -14,7 +14,16 @@ import (
 	"github.com/scottfridlund/contacts/backend/internal/person"
 )
 
-const namePresentationChunkSize = 800
+const (
+	realNameUserDefinedPrefix             = person.ReservedGoogleNameFieldPrefix
+	realFirstNameUserDefinedKey           = realNameUserDefinedPrefix + "FirstName"
+	realMiddleNamesUserDefinedKey         = realNameUserDefinedPrefix + "MiddleNames"
+	realLastNameUserDefinedKey            = realNameUserDefinedPrefix + "LastName"
+	realSuffixUserDefinedKey              = realNameUserDefinedPrefix + "Suffix"
+	realDisplayNameOverrideUserDefinedKey = realNameUserDefinedPrefix + "DisplayNameOverride"
+	realAnnotationUserDefinedKey          = realNameUserDefinedPrefix + "Annotation"
+	realExportedDisplayNameUserDefinedKey = realNameUserDefinedPrefix + "ExportedDisplayName"
+)
 
 type namePresentation struct {
 	Version          int      `json:"version"`
@@ -33,6 +42,12 @@ type namePresentation struct {
 }
 
 func isNamePresentationKey(key string) bool {
+	key = strings.TrimSpace(key)
+	return strings.HasPrefix(key, namePresentationUserDefinedKey) ||
+		strings.HasPrefix(key, realNameUserDefinedPrefix)
+}
+
+func isLegacyNamePresentationKey(key string) bool {
 	return strings.HasPrefix(strings.TrimSpace(key), namePresentationUserDefinedKey)
 }
 
@@ -53,54 +68,200 @@ func exportNamePresentation(fields map[string]contactsync.FieldState, name googl
 	name.MiddleName = ""
 	name.FamilyName = ""
 	name.HonorificSuffix = ""
-	metadata, err := encodeNamePresentation(fields, name)
+	metadata, err := encodeNamePresentation(fields, name.GivenName)
 	return name, metadata, err
 }
 
-func encodeNamePresentation(fields map[string]contactsync.FieldState, name googleName) ([]googleUserDefined, error) {
-	middleNames := fieldStrings(fields, "middle_names")
+func encodeNamePresentation(fields map[string]contactsync.FieldState, exportedDisplayName string) ([]googleUserDefined, error) {
+	middleNames, err := encodeMiddleNames(fieldStrings(fields, "middle_names"))
+	if err != nil {
+		return nil, err
+	}
+	result := []googleUserDefined{
+		{Key: realFirstNameUserDefinedKey, Value: fieldRawString(fields, "first_name")},
+	}
+	result = append(result, middleNames...)
+	result = append(result,
+		googleUserDefined{Key: realLastNameUserDefinedKey, Value: fieldRawString(fields, "last_name")},
+		googleUserDefined{Key: realSuffixUserDefinedKey, Value: fieldRawString(fields, "suffix")},
+		googleUserDefined{Key: realDisplayNameOverrideUserDefinedKey, Value: fieldRawString(fields, "display_name_override")},
+		googleUserDefined{Key: realAnnotationUserDefinedKey, Value: fieldRawString(fields, "annotation")},
+		googleUserDefined{Key: realExportedDisplayNameUserDefinedKey, Value: exportedDisplayName},
+	)
+	return result, nil
+}
+
+func encodeMiddleNames(middleNames []string) ([]googleUserDefined, error) {
 	if middleNames == nil {
 		middleNames = []string{}
 	}
-	org := fieldOrganization(fields, "organization")
-	organizationName := ""
-	if org != nil {
-		organizationName = org.Name
+	chunks := [][]string{{}}
+	for _, middleName := range middleNames {
+		chunk := chunks[len(chunks)-1]
+		candidate := append(append([]string(nil), chunk...), middleName)
+		encoded, err := json.Marshal(candidate)
+		if err != nil {
+			return nil, fmt.Errorf("encoding Google middle names: %w", err)
+		}
+		if len(encoded) > person.MaxStringValueLength && len(chunk) > 0 {
+			chunk = []string{middleName}
+			encoded, err = json.Marshal(chunk)
+			if err != nil {
+				return nil, fmt.Errorf("encoding Google middle names: %w", err)
+			}
+			if len(encoded) > person.MaxStringValueLength {
+				return nil, fmt.Errorf("google middle-name field exceeds %d characters", person.MaxStringValueLength)
+			}
+			chunks = append(chunks, chunk)
+			continue
+		}
+		if len(encoded) > person.MaxStringValueLength {
+			return nil, fmt.Errorf("google middle-name field exceeds %d characters", person.MaxStringValueLength)
+		}
+		chunks[len(chunks)-1] = candidate
 	}
-	metadata := namePresentation{
-		Version: 2, First: fieldRawString(fields, "first_name"), Middle: middleNames,
-		Last: fieldRawString(fields, "last_name"), Suffix: fieldRawString(fields, "suffix"),
-		Nickname: fieldRawString(fields, "nickname"), OrganizationName: organizationName,
-		Override: fieldRawString(fields, "display_name_override"), Annotation: fieldRawString(fields, "annotation"),
-		Given: name.GivenName, GoogleMiddle: name.MiddleName, Family: name.FamilyName, GoogleSuffix: name.HonorificSuffix,
-	}
-	encoded, err := json.Marshal(metadata)
-	if err != nil {
-		return nil, fmt.Errorf("encoding google name presentation metadata: %w", err)
-	}
-	value := base64.RawStdEncoding.EncodeToString(encoded)
-	count := (len(value) + namePresentationChunkSize - 1) / namePresentationChunkSize
-	result := make([]googleUserDefined, 0, count)
-	for i := 0; i < count; i++ {
-		end := min((i+1)*namePresentationChunkSize, len(value))
-		key := namePresentationUserDefinedKey
+	result := make([]googleUserDefined, 0, len(chunks))
+	for i, chunk := range chunks {
+		encoded, err := json.Marshal(chunk)
+		if err != nil {
+			return nil, fmt.Errorf("encoding Google middle names: %w", err)
+		}
+		key := realMiddleNamesUserDefinedKey
 		if i > 0 {
 			key += "_" + strconv.Itoa(i)
 		}
-		chunk := value[i*namePresentationChunkSize : end]
-		if i == 0 {
-			chunk = "1:" + strconv.Itoa(count) + ":" + chunk
-		}
-		result = append(result, googleUserDefined{Key: key, Value: chunk})
+		result = append(result, googleUserDefined{Key: key, Value: string(encoded)})
 	}
 	return result, nil
 }
 
 func applyNamePresentation(in googlePerson, name googleName, fields map[string]contactsync.FieldState, updatedAt time.Time) {
+	for _, entry := range in.UserDefined {
+		if strings.HasPrefix(strings.TrimSpace(entry.Key), realNameUserDefinedPrefix) {
+			applyReadableNamePresentation(in, name, fields, updatedAt)
+			return
+		}
+	}
+	applyLegacyNamePresentation(in, name, fields, updatedAt)
+}
+
+func applyReadableNamePresentation(in googlePerson, name googleName, fields map[string]contactsync.FieldState, updatedAt time.Time) {
+	values := make(map[string]string, 7)
+	middleChunks := make(map[int][]string)
+	invalid := false
+	for _, entry := range in.UserDefined {
+		key := strings.TrimSpace(entry.Key)
+		if !strings.HasPrefix(key, realNameUserDefinedPrefix) {
+			continue
+		}
+		if key == realMiddleNamesUserDefinedKey || strings.HasPrefix(key, realMiddleNamesUserDefinedKey+"_") {
+			index := 0
+			if key != realMiddleNamesUserDefinedKey {
+				suffix := strings.TrimPrefix(key, realMiddleNamesUserDefinedKey+"_")
+				parsed, err := strconv.Atoi(suffix)
+				if err != nil || parsed < 1 || strconv.Itoa(parsed) != suffix {
+					invalid = true
+					continue
+				}
+				index = parsed
+			}
+			if _, exists := middleChunks[index]; exists || len(entry.Value) > person.MaxStringValueLength {
+				invalid = true
+				continue
+			}
+			var chunk []string
+			if err := json.Unmarshal([]byte(entry.Value), &chunk); err != nil || chunk == nil {
+				invalid = true
+				continue
+			}
+			middleChunks[index] = chunk
+			continue
+		}
+		if _, exists := values[key]; exists {
+			invalid = true
+		}
+		values[key] = entry.Value
+	}
+	requiredKeys := []string{
+		realFirstNameUserDefinedKey, realLastNameUserDefinedKey,
+		realSuffixUserDefinedKey, realDisplayNameOverrideUserDefinedKey,
+		realAnnotationUserDefinedKey, realExportedDisplayNameUserDefinedKey,
+	}
+	if len(values) != len(requiredKeys) || len(middleChunks) == 0 {
+		invalid = true
+	}
+	for _, key := range requiredKeys {
+		if _, ok := values[key]; !ok {
+			invalid = true
+		}
+	}
+	var middleNames []string
+	for i := 0; i < len(middleChunks); i++ {
+		chunk, ok := middleChunks[i]
+		if !ok || (i > 0 && len(chunk) == 0) {
+			invalid = true
+			continue
+		}
+		middleNames = append(middleNames, chunk...)
+	}
+	if len(middleNames) > person.MaxMiddleNames || (len(middleChunks) > 1 && len(middleChunks[0]) == 0) {
+		invalid = true
+	}
+	for _, value := range []string{
+		values[realFirstNameUserDefinedKey], values[realLastNameUserDefinedKey],
+		values[realSuffixUserDefinedKey], values[realDisplayNameOverrideUserDefinedKey],
+		values[realAnnotationUserDefinedKey],
+	} {
+		if len(value) > person.MaxNameLength {
+			invalid = true
+		}
+	}
+	for _, middleName := range middleNames {
+		if strings.TrimSpace(middleName) == "" || len(middleName) > person.MaxNameLength {
+			invalid = true
+		}
+	}
+	if invalid {
+		fields["invalid_name_presentation"] = contactsync.FieldState{IsSet: true, Value: true, UpdatedAt: updatedAt}
+		return
+	}
+	fields["name_presentation"] = contactsync.FieldState{IsSet: true, Value: true, UpdatedAt: updatedAt}
+	fields["first_name"] = contactsync.FieldState{IsSet: true, Value: values[realFirstNameUserDefinedKey], UpdatedAt: updatedAt}
+	fields["middle_names"] = contactsync.FieldState{IsSet: true, Value: middleNames, UpdatedAt: updatedAt}
+	fields["last_name"] = contactsync.FieldState{IsSet: true, Value: values[realLastNameUserDefinedKey], UpdatedAt: updatedAt}
+	fields["nickname"] = contactsync.FieldState{IsSet: true, Value: fieldRawString(fields, "nickname"), UpdatedAt: updatedAt}
+	fields["suffix"] = contactsync.FieldState{
+		IsSet: name.HonorificSuffix == "", Value: values[realSuffixUserDefinedKey], UpdatedAt: updatedAt,
+	}
+	fields["annotation"] = contactsync.FieldState{IsSet: true, Value: values[realAnnotationUserDefinedKey], UpdatedAt: updatedAt}
+	if name.HonorificSuffix != "" {
+		fields["name_presentation_suffix_conflict"] = contactsync.FieldState{IsSet: true, Value: true, UpdatedAt: updatedAt}
+	}
+	override := values[realDisplayNameOverrideUserDefinedKey]
+	changed := strings.TrimSpace(name.GivenName) != strings.TrimSpace(values[realExportedDisplayNameUserDefinedKey]) ||
+		strings.TrimSpace(name.MiddleName) != "" || strings.TrimSpace(name.FamilyName) != ""
+	if changed {
+		fields["name_presentation_override_changed"] = contactsync.FieldState{IsSet: true, Value: true, UpdatedAt: updatedAt}
+		fields["name_presentation_observed_name"] = contactsync.FieldState{IsSet: true, Value: name, UpdatedAt: updatedAt}
+		override = strings.Join(strings.Fields(strings.Join([]string{name.GivenName, name.MiddleName, name.FamilyName}, " ")), " ")
+		var annotationConflict bool
+		override, annotationConflict = withoutAnnotation(override, values[realAnnotationUserDefinedKey])
+		if annotationConflict {
+			fields["name_presentation_annotation_conflict"] = contactsync.FieldState{IsSet: true, Value: true, UpdatedAt: updatedAt}
+		}
+		if override == "" {
+			fields["name_presentation_override_conflict"] = contactsync.FieldState{IsSet: true, Value: true, UpdatedAt: updatedAt}
+			override = values[realDisplayNameOverrideUserDefinedKey]
+		}
+	}
+	fields["display_name_override"] = contactsync.FieldState{IsSet: true, Value: override, UpdatedAt: updatedAt}
+}
+
+func applyLegacyNamePresentation(in googlePerson, name googleName, fields map[string]contactsync.FieldState, updatedAt time.Time) {
 	chunks := map[string]string{}
 	invalid := false
 	for _, entry := range in.UserDefined {
-		if !isNamePresentationKey(entry.Key) {
+		if !isLegacyNamePresentationKey(entry.Key) {
 			continue
 		}
 		if _, exists := chunks[entry.Key]; exists {

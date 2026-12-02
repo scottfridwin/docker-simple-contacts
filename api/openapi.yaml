@@ -509,7 +509,9 @@ components:
         scalar values. Max 64 fields; key max 64 chars; string value max
         1024 chars. Synced bidirectionally with Google Contacts as
         userDefined entries. New keys beginning with contacts_name_presentation
-        are reserved; already-existing local keys are preserved.
+        or real_, plus the exact keys Pronouns and contacts_pronouns, are
+        reserved; already-existing local keys are preserved but cannot be
+        exported when they conflict with Google sync fields.
     LabeledValue:
       type: object
       required: [label, value]

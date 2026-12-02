@@ -115,6 +115,9 @@ describe('PersonForm', () => {
         contacts_name_presentation_1: 'second chunk',
         contacts_name_presentation_2: 'third chunk',
         '  contacts_name_presentation_3': 'fourth chunk',
+        Pronouns: 'they/them',
+        real_FirstName: 'Scotty',
+        real_CustomField: 'preserved',
       },
     });
 
@@ -136,6 +139,9 @@ describe('PersonForm', () => {
           contacts_name_presentation_1: 'second chunk',
           contacts_name_presentation_2: 'third chunk',
           '  contacts_name_presentation_3': 'fourth chunk',
+          Pronouns: 'they/them',
+          real_FirstName: 'Scotty',
+          real_CustomField: 'preserved',
         },
       }),
     );

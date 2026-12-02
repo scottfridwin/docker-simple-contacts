@@ -361,14 +361,22 @@ preserve expected behavior.
 - API-oriented callers that request JSON must still receive JSON account data.
 
 ### D) Reserved sync metadata behavior
-- The following `custom_fields` keys are reserved for sync internals:
+- The following keys are reserved for sync internals and are not ordinary
+  `Person.custom_fields`:
 	- `google_resource_name`
 	- `_google_updated_at`
 	- `contacts_local_id`
+	- `real_*` name presentation fields
+	- `Pronouns`
+	- legacy `contacts_pronouns` and `contacts_name_presentation*` fields
 - Reserved keys must not appear as normal editable custom fields in generic
 	list/form UI.
-- Reserved keys may be shown in a separate read-only metadata area on edit
-	screens, and must be preserved across updates.
+- The canonical-name and pronouns fields are rebuilt from their corresponding
+  local Person fields on every Google write. Legacy name and pronouns entries
+  remain readable and are replaced on the next write.
+- A local custom field that collides with one of these reserved names is
+  preserved by API updates, but rejected on create and cannot be exported
+  until the collision is removed.
 
 ### E) Public OAuth verification pages
 - The root unauthenticated homepage must remain publicly accessible and explain
@@ -1057,9 +1065,11 @@ a dry-run update returns the record's existing `ExternalID` unchanged.
   Name filters also match the override while
   canonical name sorting and exact-name matching remain unchanged. Existing
   suffixes are not reclassified or migrated.
-- The `contacts_name_presentation` prefix is reserved for chunked Google
+- The `contacts_name_presentation` prefix is reserved for legacy Google
   `userDefined` name metadata. New custom-field keys with that prefix are
-  rejected; already-existing local keys are retained rather than deleted.
+  rejected; already-existing local keys are retained, but a conflicting field
+  cannot be exported. The `real_` prefix, `Pronouns`, and legacy
+  `contacts_pronouns` label are also reserved system fields.
 
 ### Updated name presentation and Google projection
 
@@ -1072,15 +1082,19 @@ override does not implicitly append the canonical suffix.
 
 Google Contacts receives the full `display_name` in its writable
 `givenName` component, with `middleName`, `familyName`, and `honorificSuffix`
-empty. Native Google nickname and organization fields remain separately
-synced. Version 2 chunked `contacts_name_presentation` metadata preserves
-canonical name parts, suffix, nickname, organization name, override,
-annotation, and the projection; version 1 remains readable. A Google-side
-visible-name edit becomes the local Display Name override, while canonical
-name parts and annotation remain distinct. If a Google edit changes the
-parenthesized annotation, retain the local annotation, log the ambiguity, and
-restore the composed projection after import. A change to Google's separate
-suffix component remains ambiguous and must not overwrite the local suffix.
+empty. Canonical first/last names, ordered middle names as readable JSON
+arrays (numbered fields only when needed to keep each value within 1024
+characters), suffix, display-name override, annotation, and the exported-name
+baseline are written as readable `real_*` `userDefined` fields. Native Google nickname and
+organization fields remain separately synced, and pronouns use the readable
+`Pronouns` label. Legacy chunked `contacts_name_presentation` versions 1 and 2
+and the `contacts_pronouns` field remain readable; a normal write replaces
+them with the readable fields. A Google-side visible-name edit becomes the
+local Display Name override, while canonical name parts and annotation remain
+distinct. If a Google edit changes the parenthesized annotation, retain the
+local annotation, log the ambiguity, and restore the composed projection after
+import. A change to Google's separate suffix component remains ambiguous and
+must not overwrite the local suffix.
 Migration `000023_display_name_projection` updates stored display names and
 clears Google cursors so every existing linked contact is projected on its
 account's next sync.

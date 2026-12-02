@@ -93,8 +93,9 @@ conflict.
   (`provider_account_id`), never by provider name alone; `display_name` (the
   connected email) is for UI labeling only, not identity matching.
 - Google sync metadata keys (`google_resource_name` (legacy), `_google_updated_at`,
-  `contacts_local_id`, `contacts_pronouns`, and the
-  `contacts_name_presentation` prefix) are reserved system fields and
+  `contacts_local_id`, `Pronouns`, legacy `contacts_pronouns`, the `real_`
+  name-field prefix, and the legacy `contacts_name_presentation` prefix) are
+  reserved system fields and
   should not be exposed as
   normal editable custom fields. Per-account remote record ids live in the
   `sync_record_links` table, not `Person.custom_fields`. `Person.custom_fields`
@@ -109,12 +110,14 @@ conflict.
   there before).
 - Google name presentation is provider-specific: export `display_name` in
   Google's writable `givenName` component and leave `middleName`, `familyName`,
-  and `honorificSuffix` empty. The native Google nickname and organization
-  fields remain separate. Version 2 chunked `contacts_name_presentation`
-  metadata preserves canonical names, nickname, organization name, override,
-  annotation, and projection; continue reading version 1. Do not repurpose
-  canonical name fields to imitate provider formatting; follow [AGENTS.md](../AGENTS.md)
-  for Google-side edits and missing/invalid metadata.
+  and `honorificSuffix` empty. Canonical first/last names, ordered middle names
+  as readable JSON arrays (numbered fields only when needed to keep values
+  within 1024 characters), suffix, override, annotation, and exported-name
+  baseline use readable `real_*` user-defined fields; pronouns use `Pronouns`. Continue
+  reading legacy chunked `contacts_name_presentation*` and
+  `contacts_pronouns` fields. Do not repurpose canonical name fields to imitate
+  provider formatting; follow [AGENTS.md](../AGENTS.md) for Google-side edits
+  and missing/invalid fields.
 - Sync robustness: a single record failing to merge/export is logged and
   skipped, not treated as fatal for the whole pull/export - and the cursor
   returned reflects whatever progress was actually made, never a stale
@@ -155,14 +158,14 @@ conflict.
   initial sync never reached the local copy on a later "remote wins"
   merge - both are now included there too. `pronouns` has no native Google
   People API field, so it round-trips through a reserved userDefined entry
-  (`contacts_pronouns`, distinct from the user's own custom fields) instead -
+  (`Pronouns`, distinct from the user's own custom fields) instead -
   exported by `toGooglePerson`, imported by `toProviderRecord`, and included
   in `fieldAwareUpdate` like any other field.
 - Google's People API has only one `middleName` string, unlike our ordered
   `middle_names` array. The current projection leaves Google's component
-  empty and preserves canonical middle names in reserved presentation
-  metadata; contacts imported without that metadata retain Google's supplied
-  middle-name component.
+  empty and preserves canonical middle names in the readable
+  `real_MiddleNames` JSON field; contacts imported without readable fields or
+  legacy metadata retain Google's supplied middle-name component.
 - Keep public verification pages available without login: home page with app
   purpose and privacy policy at `/privacy`.
 - Sharing: an owner can share an individual Person with another account
