@@ -1008,6 +1008,15 @@ func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID
 	// A repeated type/name in one Google payload is indistinguishable from a
 	// duplicate row. Deduping here also prevents later exports from amplifying it.
 	raw := dedupeRelationshipValues(fieldLabeledValues(fields, "relations"))
+	source, err := a.people.Get(ctx, personID)
+	if err != nil {
+		a.logger.Warn("failed to load relationship source for reconciliation", "person_id", personID, "error", err)
+		return
+	}
+	var ownerCtx context.Context
+	if sharedWithViewer(ctx, source) {
+		ownerCtx = authn.WithUserID(ctx, *source.OwnerID)
+	}
 	existing, err := a.people.ListRelationships(ctx, personID)
 	if err != nil {
 		a.logger.Warn("failed to load relationships for reconciliation", "person_id", personID, "error", err)
@@ -1038,6 +1047,30 @@ func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID
 		if err != nil {
 			a.logger.Warn("failed to resolve relationship name", "person_id", personID, "error", err)
 			return
+		}
+		if ownerCtx != nil {
+			ownerMatches, err := a.people.FindByDisplayName(ownerCtx, name)
+			if err != nil {
+				a.logger.Warn("failed to check owner relationship name visibility", "person_id", personID, "error", err)
+				return
+			}
+			accessibleIDs := make(map[uuid.UUID]struct{}, len(matches))
+			for _, match := range matches {
+				accessibleIDs[match.ID] = struct{}{}
+			}
+			privateMatch := false
+			for _, ownerMatch := range ownerMatches {
+				if _, accessible := accessibleIDs[ownerMatch.ID]; !accessible {
+					// The provider name matches a contact in the source
+					// owner's account that this viewer cannot access. Do not
+					// turn that private link into a visible name-only relation.
+					privateMatch = true
+					break
+				}
+			}
+			if privateMatch {
+				continue
+			}
 		}
 		if len(matches) == 1 && matches[0].ID != personID {
 			id := matches[0].ID

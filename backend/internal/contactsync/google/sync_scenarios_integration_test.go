@@ -397,6 +397,89 @@ func TestScenario_SharedRecipientRelationshipSync(t *testing.T) {
 	}
 }
 
+func TestScenario_SharedRelationshipSyncRespectsEndpointAccess(t *testing.T) {
+	share := func(owner, recipient *scenario, p *person.Person) {
+		t.Helper()
+		recipientID, _ := authn.UserID(recipient.ctx)
+		var email string
+		if err := owner.pool.QueryRow(context.Background(), `SELECT email FROM users WHERE id=$1`, recipientID).Scan(&email); err != nil {
+			t.Fatal(err)
+		}
+		if _, errs, err := owner.people.CreateShare(owner.ctx, p.ID, email); err != nil || errs.HasErrors() {
+			t.Fatalf("share %s with recipient: %v %v", p.ID, errs, err)
+		}
+	}
+	setRemoteRelationship := func(recipient *scenario, source *person.Person, relatedName string) {
+		t.Helper()
+		link, err := recipient.links.Get(recipient.ctx, recipient.account.ID, source.ID)
+		if err != nil {
+			t.Fatalf("get recipient's link for %s: %v", source.ID, err)
+		}
+		recipient.server.mutate(link.RemoteID, time.Now().UTC().Add(time.Hour), func(remote *googlePerson) {
+			remote.Relations = []googleRelation{{Type: "spouse", Person: relatedName}}
+		})
+		if err := recipient.sync(contactsync.Job{}); err != nil {
+			t.Fatalf("sync remote relationship for %s: %v", source.ID, err)
+		}
+	}
+
+	t.Run("shared endpoints resolve to a linked relationship", func(t *testing.T) {
+		owner, recipient := newScenario(t), newScenario(t)
+		source := owner.createLocal("Morgan", "Source")
+		related := owner.createLocal("Riley", "Related")
+		share(owner, recipient, source)
+		share(owner, recipient, related)
+		if err := recipient.sync(contactsync.Job{}); err != nil {
+			t.Fatalf("initial recipient sync: %v", err)
+		}
+
+		setRemoteRelationship(recipient, source, related.DisplayName)
+		views, err := recipient.people.ListRelationships(recipient.ctx, source.ID)
+		if err != nil || len(views) != 1 || views[0].RelatedPersonID == nil || *views[0].RelatedPersonID != related.ID {
+			t.Fatalf("recipient's relationship view = %+v, %v; want one link to shared contact %s", views, err, related.ID)
+		}
+	})
+
+	t.Run("private related endpoint is not imported or exported", func(t *testing.T) {
+		owner, recipient := newScenario(t), newScenario(t)
+		source := owner.createLocal("Taylor", "Shared")
+		private := owner.createLocal("Jordan", "Private")
+		if _, errs, err := owner.people.CreateRelationship(owner.ctx, source.ID, person.RelationshipInput{
+			Type: person.RelationSpouse, RelatedPersonID: &private.ID,
+		}); err != nil || errs.HasErrors() {
+			t.Fatalf("create owner's private relationship: %v %v", errs, err)
+		}
+		share(owner, recipient, source)
+		if err := recipient.sync(contactsync.Job{}); err != nil {
+			t.Fatalf("initial recipient sync: %v", err)
+		}
+		link, err := recipient.links.Get(recipient.ctx, recipient.account.ID, source.ID)
+		if err != nil {
+			t.Fatalf("get recipient's source link: %v", err)
+		}
+		remote, ok := recipient.server.get(link.RemoteID)
+		if !ok || len(remote.Relations) != 0 {
+			t.Fatalf("recipient's Google relationship for a private contact = %+v", remote.Relations)
+		}
+
+		privateName := private.DisplayName
+		if _, errs, err := recipient.people.CreateRelationship(recipient.ctx, source.ID, person.RelationshipInput{
+			Type: person.RelationSpouse, RelatedPersonName: &privateName,
+		}); err != nil || errs.HasErrors() {
+			t.Fatalf("seed stale name-only relationship: %v %v", errs, err)
+		}
+		setRemoteRelationship(recipient, source, private.DisplayName)
+		views, err := recipient.people.ListRelationships(recipient.ctx, source.ID)
+		if err != nil || len(views) != 0 {
+			t.Fatalf("recipient sees relationship to a private contact: %+v, %v", views, err)
+		}
+		ownerViews, err := owner.people.ListRelationships(owner.ctx, source.ID)
+		if err != nil || len(ownerViews) != 1 || ownerViews[0].RelatedPersonID == nil || *ownerViews[0].RelatedPersonID != private.ID {
+			t.Fatalf("owner's relationship view = %+v, %v; want original private link preserved", ownerViews, err)
+		}
+	})
+}
+
 func TestScenario_ConcurrentPhotoChangesDuringDownload(t *testing.T) {
 	for _, action := range []string{"replace", "delete", "add-and-delete"} {
 		t.Run(action, func(t *testing.T) {

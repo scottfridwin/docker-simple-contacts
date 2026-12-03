@@ -8,8 +8,9 @@ for. Timestamps referenced below are UTC.
 
 ## Automated coverage
 
-Scenarios 1-10 (and the 404-recreation fix, exact-name matching, and
-per-field merge fixes below) are exercised automatically in
+Scenarios 1-10 (and the 404-recreation fix, exact-name matching, per-field
+merge, and shared-relationship visibility fixes below) are exercised
+automatically in
 `backend/internal/contactsync/google/sync_scenarios_integration_test.go`,
 run via `make backend-integration` (needs `TEST_DATABASE_URL`). They run the
 real `Adapter.Sync()` against a real Postgres-backed `person.Service` and a
@@ -507,3 +508,11 @@ Google) or should instead respect the local delete and skip re-creating it.
     annotation is retained and not duplicated. Confirm legacy version 1
     metadata remains readable and that the migration's cursor reset causes
     existing linked Google contacts to be re-exported.
+
+25. **Shared relationship visibility.** Share contact A with a recipient but
+    keep related contact B private. Confirm A's relationship to B is omitted
+    from the recipient's Google export, and that importing a Google
+    relationship named B neither exposes a name-only relationship nor
+    preserves a stale name-only duplicate. Then share B as well and confirm
+    the imported relationship resolves to the shared contact. Automated in
+    `TestScenario_SharedRelationshipSyncRespectsEndpointAccess`.

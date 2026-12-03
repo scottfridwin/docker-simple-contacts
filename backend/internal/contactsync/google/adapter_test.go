@@ -1035,7 +1035,7 @@ func (s *relPersonService) Get(_ context.Context, id uuid.UUID) (*person.Person,
 	if s.getResult != nil && s.getResult.ID == id {
 		return s.getResult, nil
 	}
-	return nil, person.ErrNotFound
+	return &person.Person{ID: id}, nil
 }
 
 func (s *relPersonService) Update(_ context.Context, id uuid.UUID, _ person.UpdateInput) (*person.Person, person.ValidationErrors, error) {
