@@ -225,7 +225,10 @@ paths:
         schema: { type: string, format: uuid }
     get:
       summary: List a person's relationships (both directions)
-      description: Returns linked relationships only when the caller can access both contacts.
+      description: |
+        Returns linked relationships only when the caller can access both
+        contacts. Sync import of a shared contact omits a relationship name
+        that matches a contact in the owner's account the caller cannot access.
       operationId: listRelationships
       responses:
         '200':

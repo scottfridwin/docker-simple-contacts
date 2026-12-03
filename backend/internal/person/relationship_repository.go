@@ -544,10 +544,9 @@ func (r *Repository) ReplaceRelationships(ctx context.Context, personID uuid.UUI
 	return nil
 }
 
-// FindByDisplayName returns every non-deleted, owner-scoped Person with an
-// exact display_name match, used to resolve provider-supplied relationship
-// names (e.g. Google's free-text relation "person" field) to a local
-// contact when possible.
+// FindByDisplayName returns every non-deleted Person accessible to the
+// current account with an exact display_name match, used to resolve
+// provider-supplied relationship names to a local contact when possible.
 func (r *Repository) FindByDisplayName(ctx context.Context, name string) ([]Person, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -560,7 +559,10 @@ func (r *Repository) FindByDisplayName(ctx context.Context, name string) ([]Pers
 		WHERE display_name = $1 AND deleted_at IS NULL`
 	args := []any{name}
 	if ownerID, ok := authn.UserID(ctx); ok {
-		q += ` AND owner_id = $2`
+		q += ` AND (owner_id = $2 OR EXISTS (
+			SELECT 1 FROM person_shares ps
+			WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $2
+		))`
 		args = append(args, ownerID)
 	}
 	rows, err := r.pool.Query(ctx, q, args...)

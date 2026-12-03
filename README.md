@@ -259,9 +259,12 @@ Sibling/Partner are symmetric). Manage relationships via `GET/POST
 type). Google sync only stores a relation as a free-text name with no link to
 a real record; on import we link to an existing contact only when its display
 name matches exactly and unambiguously, otherwise the relationship is kept as
-name-only so the information isn't lost. Owners and share recipients can
-manage relationships on contacts they can access; creating or viewing a link
-to another contact requires access to both contacts.
+name-only so the information isn't lost. When syncing a shared contact, a
+relationship name matching a contact in the owner's account is imported only
+if that same contact is accessible to the recipient; otherwise it is omitted
+rather than exposed as a name-only relationship. Owners and share recipients
+can manage relationships on contacts they can access; creating or viewing a
+link to another contact requires access to both contacts.
 
 **Delete behavior:** soft delete with recycle-bin semantics. Deleted records are
 excluded from reads and permanently purged after `PURGE_AFTER_DAYS` (default 30)
