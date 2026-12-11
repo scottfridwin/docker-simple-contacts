@@ -410,6 +410,11 @@ The backend logs sync activity as structured JSON to stdout
 - `"msg":"google sync failed"` (error level) — includes the underlying error;
   the same message is also shown as "Last error" under the account in the
   sync drawer.
+- Expired Google sync tokens automatically trigger a full pull and obtain a
+  fresh cursor. Accounts in an error state are retried periodically at their
+  configured sync frequency; accounts requiring reconnection are not. Transient
+  OAuth token-refresh failures are retried, while revoked credentials require
+  reconnecting the Google account.
 - `"msg":"reconciling due sync account"` — logged each time the periodic
   reconciliation loop decides an account's configured frequency has elapsed
   and triggers another sync; if you never see this after the initial connect,

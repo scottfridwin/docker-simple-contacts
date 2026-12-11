@@ -136,7 +136,7 @@ func (r *Runner) runDueAccounts(ctx context.Context) {
 		if freq <= 0 {
 			freq = 5 * time.Minute
 		}
-		if account.LastSyncedAt != nil && now.Sub(*account.LastSyncedAt) < freq {
+		if account.Status != "error" && account.LastSyncedAt != nil && now.Sub(*account.LastSyncedAt) < freq {
 			continue
 		}
 		accountCtx := ctx

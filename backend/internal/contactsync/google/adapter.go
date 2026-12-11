@@ -256,12 +256,17 @@ func (a *Adapter) resolveIdentity(ctx context.Context, tok *oauth2.Token) (strin
 // RefreshAuthorization refreshes a Google OAuth token using the refresh token.
 func (a *Adapter) RefreshAuthorization(ctx context.Context, session contactsync.AuthSession) (contactsync.AuthSession, error) {
 	if strings.TrimSpace(session.RefreshToken) == "" {
-		return contactsync.AuthSession{}, errors.New("google refresh token is missing")
+		return contactsync.AuthSession{}, &reauthRequiredError{errors.New("google refresh token is missing")}
 	}
 	source := a.oauthConfig("").TokenSource(ctx, &oauth2.Token{RefreshToken: session.RefreshToken})
 	tok, err := source.Token()
 	if err != nil {
-		return contactsync.AuthSession{}, fmt.Errorf("google oauth refresh failed: %w", err)
+		refreshErr := fmt.Errorf("google oauth refresh failed: %w", err)
+		var retrieveErr *oauth2.RetrieveError
+		if errors.As(err, &retrieveErr) && retrieveErr.ErrorCode == "invalid_grant" {
+			return contactsync.AuthSession{}, &reauthRequiredError{refreshErr}
+		}
+		return contactsync.AuthSession{}, refreshErr
 	}
 	refreshed := session
 	if tok.AccessToken != "" {
@@ -322,6 +327,7 @@ func (a *Adapter) ListChanges(ctx context.Context, session contactsync.AuthSessi
 	switch {
 	case body.NextPageToken != "":
 		next.PageToken = body.NextPageToken
+		next.FullPull = state.FullPull || (state.PageToken == "" && state.SyncToken == "")
 	case body.NextSyncToken != "":
 		next.SyncToken = body.NextSyncToken
 	default:
@@ -342,6 +348,7 @@ func (a *Adapter) ListChanges(ctx context.Context, session contactsync.AuthSessi
 type contactSyncCursor struct {
 	PageToken string `json:"p,omitempty"`
 	SyncToken string `json:"s,omitempty"`
+	FullPull  bool   `json:"f,omitempty"`
 }
 
 func decodeContactSyncCursor(raw string) contactSyncCursor {
@@ -669,7 +676,7 @@ func (a *Adapter) Sync(ctx context.Context, account contactsync.Account, job con
 	}
 	session, err = a.ensureSession(ctx, &account, session)
 	if err != nil {
-		return a.markAccountFailed(ctx, &account, &reauthRequiredError{err})
+		return a.markAccountFailed(ctx, &account, err)
 	}
 	// Evict this run's cached group list on exit, so a later run (whether
 	// the next scheduled sync or a one-off syncLocalJob push) always sees
@@ -693,10 +700,12 @@ func (a *Adapter) Sync(ctx context.Context, account contactsync.Account, job con
 	}
 
 	if fullPull {
+		session, err = sessionFromAccount(account)
+		if err != nil {
+			return a.markAccountFailed(ctx, &account, &reauthRequiredError{err})
+		}
 		if err := a.exportLocal(ctx, &account, session); err != nil {
-			if errors.Is(err, errLeaveShare) {
-				account.SyncCursor = ""
-			}
+			account.SyncCursor = ""
 			return a.markAccountFailed(ctx, &account, err)
 		}
 	}
@@ -1183,7 +1192,8 @@ func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, 
 	accountID := account.ID
 	current := cursor
 	seen := 0
-	fullPull := strings.TrimSpace(cursor) == ""
+	fullPull := strings.TrimSpace(cursor) == "" || decodeContactSyncCursor(cursor).FullPull
+	restarted := false
 	var pending []pendingRelationship
 	for {
 		// A single Sync() run - especially a large pull slowed by repeated
@@ -1195,16 +1205,17 @@ func (a *Adapter) pullRemote(ctx context.Context, account *contactsync.Account, 
 		// 401 even though the account's credentials are actually fine.
 		refreshed, err := a.ensureSession(ctx, account, session)
 		if err != nil {
-			return current, seen, fullPull, &reauthRequiredError{err}
+			return current, seen, fullPull, err
 		}
 		session = refreshed
 		page, err := a.ListChanges(ctx, session, current)
 		if err != nil {
 			var apiErr *apiError
-			if errors.As(err, &apiErr) && apiErr.Status == http.StatusGone && current != "" {
+			if !restarted && current != "" && errors.As(err, &apiErr) && apiErr.expiredSyncToken() {
 				a.logger.Info("google sync token expired, restarting full pull", "account_id", accountID)
 				current = ""
 				fullPull = true
+				restarted = true
 				continue
 			}
 			// Preserve progress already made through earlier pages in this
@@ -1257,7 +1268,7 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 		// one refresh at the top of Sync().
 		refreshed, err := a.ensureSession(ctx, account, session)
 		if err != nil {
-			return &reauthRequiredError{err}
+			return err
 		}
 		session = refreshed
 		rows, total, err := a.people.List(ctx, person.ListParams{Page: page, PageSize: 100, SortField: "updated_at", SortDesc: false})
@@ -1688,7 +1699,7 @@ func fieldIsSet(fields map[string]contactsync.FieldState, key string) bool {
 
 func (a *Adapter) ensureSession(ctx context.Context, account *contactsync.Account, session contactsync.AuthSession) (contactsync.AuthSession, error) {
 	if session.AccessToken == "" {
-		return contactsync.AuthSession{}, errors.New("google access token is missing")
+		return contactsync.AuthSession{}, &reauthRequiredError{errors.New("google access token is missing")}
 	}
 	if session.ExpiresAt.IsZero() || session.ExpiresAt.After(time.Now().Add(2*time.Minute)) {
 		return session, nil
@@ -2705,6 +2716,33 @@ func (a *Adapter) getContact(ctx context.Context, token string, resource string)
 type apiError struct {
 	Status int
 	Body   string
+}
+
+func (e *apiError) expiredSyncToken() bool {
+	if e.Status == http.StatusGone {
+		return true
+	}
+	if e.Status != http.StatusBadRequest {
+		return false
+	}
+	var response struct {
+		Error struct {
+			Details []struct {
+				Type   string `json:"@type"`
+				Reason string `json:"reason"`
+				Domain string `json:"domain"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(e.Body), &response); err != nil {
+		return false
+	}
+	for _, detail := range response.Error.Details {
+		if detail.Type == "type.googleapis.com/google.rpc.ErrorInfo" && detail.Reason == "EXPIRED_SYNC_TOKEN" && detail.Domain == "people.googleapis.com" {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *apiError) Error() string {

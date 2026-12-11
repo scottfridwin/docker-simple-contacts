@@ -20,6 +20,62 @@ import (
 	"github.com/scottfridlund/contacts/backend/internal/person"
 )
 
+func TestExpiredSyncTokenError(t *testing.T) {
+	const expired = `{"error":{"code":400,"status":"FAILED_PRECONDITION","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"EXPIRED_SYNC_TOKEN","domain":"people.googleapis.com"}]}}`
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"Google expired token", http.StatusBadRequest, expired, true},
+		{"legacy gone", http.StatusGone, "", true},
+		{"other bad request", http.StatusBadRequest, `{"error":{"message":"bad request"}}`, false},
+		{"wrong domain", http.StatusBadRequest, strings.ReplaceAll(expired, "people.googleapis.com", "other.googleapis.com"), false},
+		{"wrong error type", http.StatusBadRequest, strings.ReplaceAll(expired, "google.rpc.ErrorInfo", "google.rpc.Other"), false},
+		{"malformed response", http.StatusBadRequest, `EXPIRED_SYNC_TOKEN`, false},
+		{"server error", http.StatusInternalServerError, expired, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := (&apiError{Status: tc.status, Body: tc.body}).expiredSyncToken(); got != tc.want {
+				t.Fatalf("expiredSyncToken() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRefreshAuthorizationDistinguishesTransientFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body       string
+		refresh    string
+		wantReauth bool
+	}{
+		{"transient outage", http.StatusServiceUnavailable, `{"error":"temporarily_unavailable"}`, "refresh-token", false},
+		{"revoked refresh token", http.StatusBadRequest, `{"error":"invalid_grant"}`, "refresh-token", true},
+		{"missing refresh token", http.StatusOK, `{}`, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			adapter := &Adapter{cfg: Config{TokenURL: server.URL, ClientID: "test", ClientSecret: "test"}}
+			_, err := adapter.RefreshAuthorization(context.Background(), contactsync.AuthSession{RefreshToken: tc.refresh})
+			if err == nil {
+				t.Fatal("expected refresh failure")
+			}
+			var reauth *reauthRequiredError
+			if got := errors.As(err, &reauth); got != tc.wantReauth {
+				t.Fatalf("reauth required = %v, want %v: %v", got, tc.wantReauth, err)
+			}
+		})
+	}
+}
+
 // TestPersonToRecordUsesProvidedExternalID guards the multi-account collision
 // fix: the remote resource id must come from the caller (looked up per sync
 // account) instead of a single shared Person.custom_fields value, since one
