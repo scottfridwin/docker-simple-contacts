@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -16,6 +17,47 @@ import (
 	"github.com/scottfridlund/contacts/backend/internal/authn"
 	"github.com/scottfridlund/contacts/backend/internal/secretbox"
 )
+
+func TestListDueRetriesErrorAccountsAtConfiguredInterval(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+	owner := createSyncTestUser(t, ctx, pool, "due-error-accounts")
+	repo := NewRepository(pool)
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name   string
+		status string
+		age    time.Duration
+		want   bool
+	}{
+		{"stale-error", "error", 6 * time.Minute, true},
+		{"recent-error", "error", time.Minute, false},
+		{"reconnect", "reconnect_required", time.Hour, false},
+		{"connected", "connected", time.Minute, true},
+	} {
+		account, err := repo.Create(authn.WithUserID(ctx, owner), &Account{
+			Provider: "google", ProviderAccountID: tc.name, Status: tc.status, SyncFrequencyMinutes: 5,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM sync_accounts WHERE id = $1", account.ID) })
+		if _, err := pool.Exec(ctx, "UPDATE sync_accounts SET updated_at = $2 WHERE id = $1", account.ID, now.Add(-tc.age)); err != nil {
+			t.Fatal(err)
+		}
+		due, err := repo.ListDue(ctx, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, candidate := range due {
+			found = found || candidate.ID == account.ID
+		}
+		if found != tc.want {
+			t.Errorf("%s due = %v, want %v", tc.name, found, tc.want)
+		}
+	}
+}
 
 // These tests run only with `-tags=integration` and require TEST_DATABASE_URL
 // pointing at a migrated PostgreSQL instance.

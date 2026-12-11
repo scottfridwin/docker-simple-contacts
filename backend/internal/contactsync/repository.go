@@ -267,7 +267,8 @@ func (r *Repository) ListDue(ctx context.Context, before time.Time) ([]Account, 
 	const q = `
 		SELECT id, owner_id, provider, provider_account_id, display_name, access_token, refresh_token, expires_at, scope, sync_cursor, sync_frequency_minutes, status, last_synced_at, last_error, created_at, updated_at
 		FROM sync_accounts
-		WHERE status = 'connected' AND (last_synced_at IS NULL OR last_synced_at < $1)
+		WHERE (status = 'connected' AND (last_synced_at IS NULL OR last_synced_at < $1))
+		   OR (status = 'error' AND updated_at <= $1 - (CASE WHEN sync_frequency_minutes > 0 THEN sync_frequency_minutes ELSE 5 END * interval '1 minute'))
 		ORDER BY last_synced_at NULLS FIRST, id ASC`
 	rows, err := r.pool.Query(ctx, q, before)
 	if err != nil {

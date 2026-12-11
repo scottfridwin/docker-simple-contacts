@@ -421,18 +421,19 @@ func TestRunnerRunDueAccountsReconcilesOnSchedule(t *testing.T) {
 	neverSynced := Account{ID: uuid.New(), Provider: "google", SyncFrequencyMinutes: 5}
 	staleSynced := Account{ID: uuid.New(), Provider: "google", SyncFrequencyMinutes: 5, LastSyncedAt: timePtr(now.Add(-10 * time.Minute))}
 	recentlySynced := Account{ID: uuid.New(), Provider: "google", SyncFrequencyMinutes: 30, LastSyncedAt: timePtr(now.Add(-1 * time.Minute))}
+	retryError := Account{ID: uuid.New(), Provider: "google", Status: "error", SyncFrequencyMinutes: 30, LastSyncedAt: timePtr(now.Add(-1 * time.Minute))}
 
 	proc := &fakeProcessor{}
 	runner := NewRunner(
-		&fakeAccountStore{due: []Account{neverSynced, staleSynced, recentlySynced}},
+		&fakeAccountStore{due: []Account{neverSynced, staleSynced, recentlySynced, retryError}},
 		&fakeQueue{},
 		proc,
 		nil,
 	)
 	runner.runDueAccounts(context.Background())
 
-	if len(proc.processed) != 2 {
-		t.Fatalf("expected 2 accounts processed (never-synced + stale), got %d: %#v", len(proc.processed), proc.processed)
+	if len(proc.processed) != 3 {
+		t.Fatalf("expected 3 accounts processed (never-synced, stale, error retry), got %d: %#v", len(proc.processed), proc.processed)
 	}
 }
 

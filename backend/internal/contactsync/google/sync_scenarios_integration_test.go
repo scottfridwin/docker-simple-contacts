@@ -877,6 +877,155 @@ func TestScenario_NewContactInGoogle(t *testing.T) {
 	}
 }
 
+func TestExpiredSyncTokenRecoversAcrossInterruptedFullPulls(t *testing.T) {
+	sc := newScenario(t)
+	sc.linked("Grace", "Hopper")
+	local := sc.createLocal("Ada", "Lovelace")
+	sc.server.seed(googlePerson{Names: []googleName{{GivenName: "Mary", FamilyName: "Jackson"}}})
+	sc.server.setListPageSize(1)
+
+	expirations, failedPage := 0, false
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/people/me/connections" {
+			if r.URL.Query().Get("syncToken") != "" && expirations < 2 {
+				expirations++
+				http.Error(w, `{"error":{"code":400,"status":"FAILED_PRECONDITION","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"EXPIRED_SYNC_TOKEN","domain":"people.googleapis.com"}]}}`, http.StatusBadRequest)
+				return
+			}
+			if r.URL.Query().Get("pageToken") != "" && !failedPage {
+				failedPage = true
+				http.Error(w, "temporary failure", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		sc.server.handle(w, r)
+	}))
+	defer proxy.Close()
+	sc.adapter.cfg.PeopleBaseURL = proxy.URL
+
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("expected interrupted full pull to fail")
+	}
+	if cursor := decodeContactSyncCursor(sc.account.SyncCursor); cursor.PageToken == "" || !cursor.FullPull {
+		t.Fatalf("full pull progress was not retained: %+v", cursor)
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("resume full pull: %v", err)
+	}
+	if _, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID); err != nil {
+		t.Fatalf("local contact was not exported after resuming full pull: %v", err)
+	}
+	if sc.account.Status != "connected" || sc.account.SyncCursor == "" {
+		t.Fatalf("account did not recover: status=%q cursor=%q", sc.account.Status, sc.account.SyncCursor)
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("recover from a second expiration: %v", err)
+	}
+	if expirations != 2 {
+		t.Fatalf("expirations handled = %d, want 2", expirations)
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("incremental sync after recovery: %v", err)
+	}
+	people, _, err := sc.people.List(sc.ctx, person.ListParams{Page: 1, PageSize: 100})
+	if err != nil || len(people) != 3 || len(sc.server.all()) != 3 {
+		t.Fatalf("recovery duplicated or lost contacts: local=%d remote=%d err=%v", len(people), len(sc.server.all()), err)
+	}
+}
+
+func TestExpiredSyncTokenRestartIsBounded(t *testing.T) {
+	sc := newScenario(t)
+	sc.linked("Grace", "Hopper")
+	sc.server.seed(googlePerson{Names: []googleName{{GivenName: "Mary", FamilyName: "Jackson"}}})
+	sc.server.setListPageSize(1)
+	calls := 0
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/people/me/connections" {
+			calls++
+			if r.URL.Query().Get("syncToken") != "" || r.URL.Query().Get("pageToken") != "" {
+				http.Error(w, `{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"EXPIRED_SYNC_TOKEN","domain":"people.googleapis.com"}]}}`, http.StatusBadRequest)
+				return
+			}
+		}
+		sc.server.handle(w, r)
+	}))
+	defer proxy.Close()
+	sc.adapter.cfg.PeopleBaseURL = proxy.URL
+
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("expected repeated expiration to be reported")
+	}
+	if calls != 3 {
+		t.Fatalf("list calls = %d, want one restart and 3 calls", calls)
+	}
+	if cursor := decodeContactSyncCursor(sc.account.SyncCursor); cursor.PageToken == "" || !cursor.FullPull {
+		t.Fatalf("full pull progress was not retained: %+v", cursor)
+	}
+}
+
+type failingExportListService struct{ personService }
+
+func (s failingExportListService) List(context.Context, person.ListParams) ([]person.Person, int, error) {
+	return nil, 0, errors.New("temporary list failure")
+}
+
+func TestFullPullRetriesExportAfterFailure(t *testing.T) {
+	sc := newScenario(t)
+	sc.linked("Grace", "Hopper")
+	local := sc.createLocal("Ada", "Lovelace")
+	sc.account.SyncCursor = ""
+	sc.adapter.people = failingExportListService{sc.people}
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("expected export failure")
+	}
+	if sc.account.SyncCursor != "" {
+		t.Fatalf("failed full export retained cursor %q", sc.account.SyncCursor)
+	}
+	sc.adapter.people = sc.people
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry full sync: %v", err)
+	}
+	if _, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID); err != nil {
+		t.Fatalf("local contact was not exported on retry: %v", err)
+	}
+}
+
+func TestOAuthRefreshRetriesTransientFailure(t *testing.T) {
+	sc := newScenario(t)
+	available := false
+	refreshCalls := 0
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		refreshCalls++
+		w.Header().Set("Content-Type", "application/json")
+		if !available {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"temporarily_unavailable"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"access_token":"new-access-token","refresh_token":"rotated-refresh-token","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer tokenServer.Close()
+	sc.adapter.cfg.TokenURL = tokenServer.URL
+	sc.adapter.cfg.ClientID = "test-client"
+	sc.adapter.cfg.ClientSecret = "test-secret"
+	refresh := "original-refresh-token"
+	expired := time.Now().Add(-time.Hour)
+	sc.account.RefreshToken = &refresh
+	sc.account.ExpiresAt = &expired
+
+	if err := sc.sync(contactsync.Job{}); err == nil || sc.account.Status != "error" {
+		t.Fatalf("transient refresh failure: status=%q err=%v", sc.account.Status, err)
+	}
+	available = true
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry refresh: %v", err)
+	}
+	if sc.account.Status != "connected" || sc.account.AccessToken == nil || *sc.account.AccessToken != "new-access-token" ||
+		sc.account.RefreshToken == nil || *sc.account.RefreshToken != "rotated-refresh-token" || refreshCalls < 2 {
+		t.Fatalf("refreshed credentials were not persisted: status=%q calls=%d", sc.account.Status, refreshCalls)
+	}
+}
+
 // TestPullRemoteDoesNotDuplicateOnRetryAfterAPartialFailure guards a real
 // production incident: syncing an account with many contacts, one record's
 // write-back to Google kept failing (a persistent error outliving a.do's
