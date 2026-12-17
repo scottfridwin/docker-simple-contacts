@@ -47,7 +47,8 @@ The first iteration should not require:
   accounts of the *same* provider are supported)
 - background queue retries beyond simple retryable failures
 - webhook/push sync from providers
-- contact photos
+- contact photos (the later optional Google implementation is disabled by
+  default because it can degrade images and cause sync loops)
 - general provider contact-group synchronization; Google contact groups are
   used only to represent local labels
 - shared provider contact books (individual Person sharing between application

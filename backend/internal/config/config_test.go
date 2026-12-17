@@ -21,7 +21,7 @@ func clearEnv(t *testing.T) {
 		"OIDC_REDIRECT_URI", "SESSION_SECRET", "SESSION_SECRET_FILE",
 		"GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_ID_FILE", "GOOGLE_CLIENT_SECRET",
 		"GOOGLE_CLIENT_SECRET_FILE", "GOOGLE_REDIRECT_URL", "GOOGLE_REDIRECT_URI",
-		"GOOGLE_SYNC_DRY_RUN", "TOKEN_ENCRYPTION_KEY", "TOKEN_ENCRYPTION_KEY_FILE",
+		"GOOGLE_SYNC_DRY_RUN", "GOOGLE_PHOTO_SYNC_ENABLED", "TOKEN_ENCRYPTION_KEY", "TOKEN_ENCRYPTION_KEY_FILE",
 	} {
 		t.Setenv(k, "")
 	}
@@ -84,6 +84,37 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	}
 	if len(cfg.CORSAllowedOrigins) != 2 {
 		t.Errorf("CORSAllowedOrigins = %v, want 2 defaults", cfg.CORSAllowedOrigins)
+	}
+}
+
+func TestGooglePhotoSyncConfig(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		enabled bool
+		invalid bool
+	}{
+		{"", false, false},
+		{"false", false, false},
+		{"true", true, false},
+		{"invalid", false, true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("DB_HOST", "localhost")
+			t.Setenv("DB_USER", "app")
+			t.Setenv("DB_PASSWORD", "secret")
+			t.Setenv("GOOGLE_PHOTO_SYNC_ENABLED", tc.value)
+			cfg, err := Load()
+			if tc.invalid {
+				if err == nil || !strings.Contains(err.Error(), "GOOGLE_PHOTO_SYNC_ENABLED") {
+					t.Fatalf("error = %v, want invalid photo sync setting", err)
+				}
+				return
+			}
+			if err != nil || cfg.GooglePhotoSyncEnabled != tc.enabled {
+				t.Fatalf("enabled = %t, error = %v; want %t", cfg.GooglePhotoSyncEnabled, err, tc.enabled)
+			}
+		})
 	}
 }
 

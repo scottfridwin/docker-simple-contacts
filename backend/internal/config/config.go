@@ -13,26 +13,27 @@ import (
 
 // Config holds all runtime configuration for the server.
 type Config struct {
-	Port               string
-	LogLevel           string
-	Env                string
-	DBHost             string
-	DBPort             string
-	DBUser             string
-	DBPassword         string
-	DBName             string
-	DBSSLMode          string
-	CORSAllowedOrigins []string
-	PurgeAfterDays     int
-	AuthentikIssuer    string
-	AuthentikClientID  string
-	AuthentikSecret    string
-	AuthentikRedirect  string
-	SessionSecret      []byte
-	GoogleClientID     string
-	GoogleClientSecret string
-	GoogleRedirectURL  string
-	GoogleSyncDryRun   bool
+	Port                   string
+	LogLevel               string
+	Env                    string
+	DBHost                 string
+	DBPort                 string
+	DBUser                 string
+	DBPassword             string
+	DBName                 string
+	DBSSLMode              string
+	CORSAllowedOrigins     []string
+	PurgeAfterDays         int
+	AuthentikIssuer        string
+	AuthentikClientID      string
+	AuthentikSecret        string
+	AuthentikRedirect      string
+	SessionSecret          []byte
+	GoogleClientID         string
+	GoogleClientSecret     string
+	GoogleRedirectURL      string
+	GoogleSyncDryRun       bool
+	GooglePhotoSyncEnabled bool
 	// TokenEncryptionKey encrypts stored OAuth tokens; required with Google sync.
 	TokenEncryptionKey []byte
 	// AuthDisabled runs without login (every request is anonymous); only for
@@ -145,6 +146,12 @@ func Load() (Config, error) {
 		}
 	}
 	cfg.GoogleSyncDryRun = getEnvBool("GOOGLE_SYNC_DRY_RUN", false)
+	if value := os.Getenv("GOOGLE_PHOTO_SYNC_ENABLED"); value != "" {
+		cfg.GooglePhotoSyncEnabled, err = strconv.ParseBool(value)
+		if err != nil {
+			return Config{}, fmt.Errorf("GOOGLE_PHOTO_SYNC_ENABLED must be a boolean, got %q", value)
+		}
+	}
 
 	keyFile, keyValue := firstEnv("TOKEN_ENCRYPTION_KEY_FILE"), firstEnv("TOKEN_ENCRYPTION_KEY")
 	if keyFile != "" || keyValue != "" || cfg.GoogleClientID != "" {

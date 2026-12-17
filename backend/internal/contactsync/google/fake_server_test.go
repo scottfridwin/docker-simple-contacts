@@ -398,6 +398,7 @@ func (s *fakeGoogleServer) handleUpdate(w http.ResponseWriter, r *http.Request, 
 	if !strings.Contains(","+r.URL.Query().Get("updatePersonFields")+",", ",relations,") {
 		p.Relations = existing.Relations
 	}
+	p.Photos = existing.Photos
 	p.ResourceName = resourceName
 	name := s.storeLocked(&p, time.Now().UTC())
 	writeJSON(w, http.StatusOK, s.withMemberships(s.contacts[name]))

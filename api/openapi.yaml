@@ -176,6 +176,7 @@ paths:
         schema: { type: string, format: uuid }
     get:
       summary: Get the locally stored contact photo
+      description: Google photo sync is disabled by default. Previously imported photos remain available.
       operationId: getPersonPhoto
       responses:
         '200':

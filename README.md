@@ -133,6 +133,7 @@ The backend is configured entirely through environment variables.
 | `GOOGLE_CLIENT_SECRET_FILE` | —    | Docker secret file for Google OAuth client secret.       |
 | `GOOGLE_REDIRECT_URL` | —          | Backend Google sync callback URL (`/api/v1/sync/google/callback`). |
 | `GOOGLE_SYNC_DRY_RUN` | `false`     | When `true`, suppresses every write to Google (create/update/delete contacts, contact group create/modify) - reads are unaffected. For testing sync against a real account with zero risk of mutating it. |
+| `GOOGLE_PHOTO_SYNC_ENABLED` | `false` | Enables Google photo import, upload, and deletion. Not recommended: photo sync can degrade images and cause sync loops. |
 | `TOKEN_ENCRYPTION_KEY_FILE` | —    | Docker secret file with the key that encrypts stored Google OAuth tokens (AES-256-GCM). Required with Google sync. Create one with `openssl rand -base64 32` and keep it with your backups: without it, connected Google accounts must be reconnected. Existing plaintext tokens are encrypted on startup. |
 | `TOKEN_ENCRYPTION_KEY` | —         | Inline token encryption key fallback (32 bytes as base64 or 64 hex characters). |
 | `SESSION_SECRET_FILE`   | —           | Docker secret file containing a 32+ byte session key.   |
@@ -351,11 +352,14 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
 - OpenAPI specification: [api/openapi.yaml](api/openapi.yaml) (validated in CI).
 
 Google callback behavior:
-- Contact photos imported from Google are stored in PostgreSQL and mirrored
-  to every connected Google account in the existing mirror-all sync model.
-  Read the photo with `GET /api/v1/persons/{id}/photo`; photo management is
-  currently performed in Google Contacts and the local app does not upload or
-  replace photos yet.
+- Google photo sync is disabled by default because it can degrade photos and
+  cause repeated syncs. Photo uploads, downloads, and photo deletions are
+  disabled; other contact fields and contact deletion continue syncing.
+  Previously imported local photos
+  remain available via `GET /api/v1/persons/{id}/photo`. The optional
+  `GOOGLE_PHOTO_SYNC_ENABLED=true` setting restores the prior behavior but
+  does not fix those issues. Changes made while disabled are not guaranteed
+  to be reconciled automatically when it is re-enabled.
 - Browser callback requests receive a human-friendly completion page and popup
   close flow.
 - API clients requesting JSON receive JSON account data.
