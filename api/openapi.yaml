@@ -211,6 +211,10 @@ paths:
         schema: { type: string, format: uuid }
     delete:
       summary: Permanently delete a deleted person
+      description: >
+        Permanently deletes the local record and queues asynchronous deletion
+        of linked Google copies, including copies in share recipients' accounts.
+        Delivery follows the normal sync retry policy.
       operationId: permanentlyDeletePerson
       responses:
         '204': { description: Permanently deleted }
@@ -742,7 +746,7 @@ components:
         scope: { type: string }
         sync_cursor: { type: string }
         sync_frequency_minutes: { type: integer }
-        status: { type: string }
+        status: { type: string, description: 'Reports error while Google contact imports remain pending retry.' }
         last_synced_at: { type: string, format: date-time, nullable: true }
         last_error: { type: string, nullable: true }
         created_at: { type: string, format: date-time }

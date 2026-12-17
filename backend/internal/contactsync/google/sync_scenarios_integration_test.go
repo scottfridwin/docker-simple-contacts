@@ -62,7 +62,17 @@ func createTestUser(t *testing.T, pool *pgxpool.Pool) uuid.UUID {
 	if err != nil {
 		t.Fatalf("creating test user: %v", err)
 	}
-	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE id = $1", id) })
+	t.Cleanup(func() {
+		for _, query := range []string{
+			"DELETE FROM sync_jobs WHERE owner_id = $1",
+			"DELETE FROM persons WHERE owner_id = $1",
+			"DELETE FROM users WHERE id = $1",
+		} {
+			if _, err := pool.Exec(context.Background(), query, id); err != nil {
+				t.Errorf("cleaning scenario user: %v", err)
+			}
+		}
+	})
 	return id
 }
 
@@ -603,6 +613,32 @@ func TestScenario_GooglePhotoImportAndDelete(t *testing.T) {
 	}
 }
 
+func TestScenario_GooglePhotoImportRecordsOriginAccount(t *testing.T) {
+	sc := newScenario(t)
+	sc.adapter.cfg.PhotoSyncEnabled = true
+	local, remoteID := sc.linked("Dorothy", "Johnson")
+	sc.people = person.NewService(person.NewRepository(sc.pool), contactsync.NewService(contactsync.NewJobRepository(sc.pool)))
+	sc.adapter.people = sc.people
+	photo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("remote photo"))
+	}))
+	defer photo.Close()
+	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
+		p.Photos = []googlePhoto{{URL: photo.URL}}
+	})
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	var total, withOrigin int
+	err := sc.pool.QueryRow(sc.ctx, `
+		SELECT count(*), count(*) FILTER (WHERE origin_account_id = $2)
+		FROM sync_jobs WHERE person_id = $1`, local.ID, sc.account.ID).Scan(&total, &withOrigin)
+	if err != nil || total != 1 || withOrigin != 1 {
+		t.Fatalf("photo sync jobs = %d, tagged = %d, err = %v; want one origin-tagged job", total, withOrigin, err)
+	}
+}
+
 func TestScenario_DisabledPhotoSyncPreservesPhotosAndSyncsContacts(t *testing.T) {
 	sc := newScenario(t)
 	local, remoteID := sc.linked("Dorothy", "Johnson")
@@ -1043,6 +1079,62 @@ func TestFullPullRetriesExportAfterFailure(t *testing.T) {
 	}
 }
 
+func TestExportReportsIndividualFailureAndContinues(t *testing.T) {
+	sc := newScenario(t)
+	_, remoteID := sc.linked("Grace", "Hopper")
+	other := sc.createLocal("Ada", "Lovelace")
+	sc.server.failNextUpdate(remoteID, 1)
+	session := contactsync.AuthSession{AccessToken: "test-access-token"}
+
+	if err := sc.adapter.exportLocal(sc.ctx, &sc.account, session, false, false); err == nil {
+		t.Fatal("expected an individual export failure to be reported")
+	}
+	if _, err := sc.links.Get(sc.ctx, sc.account.ID, other.ID); err != nil {
+		t.Fatalf("other contact was not exported: %v", err)
+	}
+	if err := sc.adapter.exportLocal(sc.ctx, &sc.account, session, false, false); err != nil {
+		t.Fatalf("retry export: %v", err)
+	}
+}
+
+func TestFullSyncRetriesIndividualExportFailure(t *testing.T) {
+	sc := newScenario(t)
+	first := sc.createLocal("Ada", "Lovelace")
+	second := sc.createLocal("Grace", "Hopper")
+	failed := false
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/people:createContact" && !failed {
+			failed = true
+			http.Error(w, "temporary failure", http.StatusServiceUnavailable)
+			return
+		}
+		sc.server.handle(w, r)
+	}))
+	defer proxy.Close()
+	sc.adapter.cfg.PeopleBaseURL = proxy.URL
+
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("expected full sync to report an export failure")
+	}
+	if sc.account.Status != "error" || sc.account.SyncCursor != "" {
+		t.Fatalf("failed sync state = %q, cursor %q", sc.account.Status, sc.account.SyncCursor)
+	}
+	if len(sc.server.all()) != 1 {
+		t.Fatalf("expected the other contact to be exported, got %d", len(sc.server.all()))
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry full sync: %v", err)
+	}
+	if sc.account.Status != "connected" || len(sc.server.all()) != 2 {
+		t.Fatalf("retry state = %q, remote contacts = %d", sc.account.Status, len(sc.server.all()))
+	}
+	for _, p := range []*person.Person{first, second} {
+		if _, err := sc.links.Get(sc.ctx, sc.account.ID, p.ID); err != nil {
+			t.Fatalf("contact %s has no link after retry: %v", p.ID, err)
+		}
+	}
+}
+
 func TestOAuthRefreshRetriesTransientFailure(t *testing.T) {
 	sc := newScenario(t)
 	available := false
@@ -1091,15 +1183,25 @@ func TestOAuthRefreshRetriesTransientFailure(t *testing.T) {
 // it) and so treats the replay as brand new.
 func TestPullRemoteDoesNotDuplicateOnRetryAfterAPartialFailure(t *testing.T) {
 	sc := newScenario(t)
+	sc.createLocal("Local", "Only")
 	sc.server.seed(googlePerson{Names: []googleName{{GivenName: "Jason", FamilyName: "Cummings"}}})
 	badName := sc.server.seed(googlePerson{Names: []googleName{{GivenName: "Bad", FamilyName: "Record"}}})
 	sc.server.failNextUpdate(badName, 20)
 
-	if err := sc.sync(contactsync.Job{}); err != nil {
-		t.Fatalf("first sync: %v", err)
+	if err := sc.sync(contactsync.Job{}); err == nil || sc.account.Status != "error" {
+		t.Fatalf("first sync should report pending import: status=%q err=%v", sc.account.Status, err)
 	}
 	if sc.account.SyncCursor == "" {
 		t.Fatal("expected the sync cursor to advance despite the other record's persistent failure")
+	}
+	foundLocalExport := false
+	for _, remote := range sc.server.all() {
+		if len(remote.Names) > 0 && strings.Contains(remote.Names[0].GivenName, "Local") {
+			foundLocalExport = true
+		}
+	}
+	if !foundLocalExport {
+		t.Fatal("unrelated local contact was not exported during a partial pull failure")
 	}
 
 	people, _, err := sc.people.List(sc.ctx, person.ListParams{Page: 1, PageSize: 100, SortField: "created_at"})
@@ -1111,15 +1213,25 @@ func TestPullRemoteDoesNotDuplicateOnRetryAfterAPartialFailure(t *testing.T) {
 		t.Fatalf("expected Jason Cummings to be imported despite the other record's failure, got %+v", people)
 	}
 	t.Cleanup(func() { _, _ = sc.pool.Exec(context.Background(), "DELETE FROM persons WHERE id = $1", jason.ID) })
-	if bad, ok := findPersonByName(t, people, "Bad", "Record"); ok {
-		t.Cleanup(func() { _, _ = sc.pool.Exec(context.Background(), "DELETE FROM persons WHERE id = $1", bad.ID) })
+	bad, ok := findPersonByName(t, people, "Bad", "Record")
+	if !ok {
+		t.Fatal("expected the failed import's local contact to remain linked")
+	}
+	t.Cleanup(func() { _, _ = sc.pool.Exec(context.Background(), "DELETE FROM persons WHERE id = $1", bad.ID) })
+	before, _ := sc.server.get(badName)
+	if err := sc.sync(contactsync.Job{PersonID: bad.ID, Kind: contactsync.ChangeKindUpdated}); !errors.Is(err, ErrSyncInProgress) {
+		t.Fatalf("job overwrote contact awaiting pull: %v", err)
+	}
+	after, _ := sc.server.get(badName)
+	if after.ETag != before.ETag {
+		t.Fatal("job wrote to Google while the import was pending")
 	}
 
 	// A second sync attempt (still failing the same record) must not
 	// re-create Jason Cummings.
 	sc.server.failNextUpdate(badName, 20)
-	if err := sc.sync(contactsync.Job{}); err != nil {
-		t.Fatalf("second sync: %v", err)
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("second sync should still report the pending import")
 	}
 	people, _, err = sc.people.List(sc.ctx, person.ListParams{Page: 1, PageSize: 100, SortField: "created_at"})
 	if err != nil {
@@ -1133,6 +1245,31 @@ func TestPullRemoteDoesNotDuplicateOnRetryAfterAPartialFailure(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("expected exactly 1 Jason Cummings after a second sync, got %d: %+v", count, people)
+	}
+	sc.server.failNextUpdate(badName, 0)
+	sc.adapter = &Adapter{
+		cfg: sc.adapter.cfg, http: sc.adapter.http, accounts: sc.accounts,
+		people: sc.people, links: sc.links, logger: sc.adapter.logger,
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry after restart: %v", err)
+	}
+	people, _, err = sc.people.List(sc.ctx, person.ListParams{Page: 1, PageSize: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCount := 0
+	for _, p := range people {
+		if p.FirstName == "Bad" && p.LastName == "Record" {
+			badCount++
+		}
+	}
+	if badCount != 1 {
+		t.Fatalf("failed import created %d local contacts, want 1", badCount)
+	}
+	pending, err := sc.links.CountPullFailures(sc.ctx, sc.account.ID)
+	if err != nil || pending != 0 || sc.account.Status != "connected" {
+		t.Fatalf("pull failure did not clear: pending=%d status=%q err=%v", pending, sc.account.Status, err)
 	}
 }
 
@@ -1270,6 +1407,35 @@ func TestScenario_NoOpRemoteMergeDoesNotLoop(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("pending sync jobs for person = %d, want 0 (a no-op merge must not raise a job)", count)
+	}
+}
+
+func TestRemoteMergeDoesNotOverwriteConcurrentLocalEdit(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Grace", "Hopper")
+	note := "local edit"
+	if _, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Notes: &note, NotesSet: true}); err != nil || validation.HasErrors() {
+		t.Fatalf("local edit: validation=%v err=%v", validation, err)
+	}
+	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
+		p.Biographies = []googleBiography{{Value: "remote edit"}}
+	})
+	remote, _ := sc.server.get(remoteID)
+	resolver, err := sc.adapter.groupResolverFor(sc.ctx, contactsync.AuthSession{AccessToken: "test-access-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	providerRecord := toProviderRecord(remote, resolver)
+	remoteModel, _ := remoteToLocal(providerRecord)
+	var pending []pendingRelationship
+	err = sc.adapter.reconcileExisting(sc.ctx, sc.account.ID, contactsync.AuthSession{AccessToken: "test-access-token"}, local, remoteModel, providerRecord, &pending)
+	var conflict *person.ConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("remote merge error = %v, want conflict", err)
+	}
+	after, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || after.Notes == nil || *after.Notes != note {
+		t.Fatalf("local note after conflict = %v, err=%v", after, err)
 	}
 }
 
@@ -1668,6 +1834,250 @@ func TestScenario_LabelsAndFavoriteSyncBothWays(t *testing.T) {
 	}
 }
 
+func TestScenario_MembershipFailureSurvivesPullAndRetries(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Ada", "Lovelace")
+	labels := []string{"Family"}
+	favorite := true
+	updated, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{
+		Labels: &labels, LabelsSet: true, IsFavorite: &favorite, IsFavoriteSet: true,
+	})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("update contact: validation=%v err=%v", validation, err)
+	}
+	sc.server.failNextMemberships(2)
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}); err == nil {
+		t.Fatal("membership failure was reported as success")
+	}
+	sc.adapter = &Adapter{
+		cfg: sc.adapter.cfg, http: sc.adapter.http, accounts: sc.accounts,
+		people: sc.people, links: sc.links, logger: sc.adapter.logger,
+	}
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("failed periodic retry was reported as success")
+	}
+	current, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || len(current.Labels) != 1 || current.Labels[0] != "Family" || !current.IsFavorite {
+		t.Fatalf("intervening pull overwrote local memberships: person=%+v err=%v", current, err)
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry memberships: %v", err)
+	}
+	groups := sc.server.groupsFor(remoteID)
+	if len(groups) != 2 || groups[0] != "Family" || groups[1] != "starred" {
+		t.Fatalf("remote memberships = %v", groups)
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("round-trip pull: %v", err)
+	}
+	current, err = sc.people.Get(sc.ctx, updated.ID)
+	if err != nil || len(current.Labels) != 1 || current.Labels[0] != "Family" || !current.IsFavorite {
+		t.Fatalf("round-trip memberships = %+v, err=%v", current, err)
+	}
+	pending, err := sc.links.ListPendingMemberships(sc.ctx, sc.account.ID)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending memberships after success = %v, err=%v", pending, err)
+	}
+}
+
+func TestScenario_CreatedContactMembershipRetryDoesNotDuplicate(t *testing.T) {
+	sc := newScenario(t)
+	local := sc.createLocal("Ada", "Lovelace")
+	labels := []string{"Family"}
+	if _, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Labels: &labels, LabelsSet: true}); err != nil || validation.HasErrors() {
+		t.Fatalf("update labels: validation=%v err=%v", validation, err)
+	}
+	sc.server.failNextMemberships(1)
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindCreated}); err == nil {
+		t.Fatal("membership failure was reported as success")
+	}
+	if len(sc.server.all()) != 1 {
+		t.Fatalf("expected one partially-created Google contact, got %d", len(sc.server.all()))
+	}
+	// Simulate a crash after Google created the contact but before its link was saved.
+	if err := sc.links.Delete(sc.ctx, sc.account.ID, local.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry partially-created contact: %v", err)
+	}
+	contacts := sc.server.all()
+	if len(contacts) != 1 {
+		t.Fatalf("retry created duplicate Google contacts: %d", len(contacts))
+	}
+	groups := sc.server.groupsFor(contacts[0].ResourceName)
+	if len(groups) != 1 || groups[0] != "Family" {
+		t.Fatalf("remote memberships = %v", groups)
+	}
+}
+
+func TestScenario_MembershipRetryPreservesRemoteEdits(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Ada", "Lovelace")
+	labels := []string{"Family"}
+	if _, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Labels: &labels, LabelsSet: true}); err != nil || validation.HasErrors() {
+		t.Fatalf("update labels: validation=%v err=%v", validation, err)
+	}
+	sc.server.failNextMemberships(1)
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}); err == nil {
+		t.Fatal("membership failure was reported as success")
+	}
+	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(remote *googlePerson) {
+		remote.Biographies = []googleBiography{{Value: "Edited in Google"}}
+	})
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry memberships and pull remote edit: %v", err)
+	}
+	remote, _ := sc.server.get(remoteID)
+	if len(remote.Biographies) != 1 || remote.Biographies[0].Value != "Edited in Google" {
+		t.Fatalf("retry overwrote remote edit: %+v", remote.Biographies)
+	}
+	current, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || current.Notes == nil || *current.Notes != "Edited in Google" || len(current.Labels) != 1 || current.Labels[0] != "Family" {
+		t.Fatalf("remote edit or label did not converge: person=%+v err=%v", current, err)
+	}
+}
+
+func TestScenario_PendingLabelsDoNotBlockRecipientFavorite(t *testing.T) {
+	owner := newScenario(t)
+	recipient := newScenario(t)
+	local, _ := owner.linked("Ada", "Lovelace")
+	var email string
+	if err := owner.pool.QueryRow(owner.ctx, `SELECT email FROM users WHERE id=$1`, recipient.account.OwnerID).Scan(&email); err != nil {
+		t.Fatal(err)
+	}
+	share, validation, err := owner.people.CreateShare(owner.ctx, local.ID, email)
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("share contact: validation=%v err=%v", validation, err)
+	}
+	if err := recipient.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("sync recipient: %v", err)
+	}
+	recipientLink, err := recipient.links.Get(recipient.ctx, recipient.account.ID, local.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels := []string{"Family"}
+	if _, validation, err := owner.people.Update(owner.ctx, local.ID, person.UpdateInput{Labels: &labels, LabelsSet: true}); err != nil || validation.HasErrors() {
+		t.Fatalf("update labels: validation=%v err=%v", validation, err)
+	}
+	owner.server.failNextMemberships(1)
+	if err := owner.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}); err == nil {
+		t.Fatal("membership failure was reported as success")
+	}
+	recipient.server.setStarred(recipientLink.RemoteID, true)
+	recipient.server.setUpdateTime(recipientLink.RemoteID, time.Now().Add(time.Hour))
+	if err := recipient.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("pull recipient favorite: %v", err)
+	}
+	recipientView, err := recipient.people.Get(recipient.ctx, local.ID)
+	if err != nil || !recipientView.IsFavorite || len(recipientView.Labels) != 1 || recipientView.Labels[0] != "Family" {
+		t.Fatalf("recipient favorite or pending label lost: person=%+v err=%v", recipientView, err)
+	}
+	ownerView, err := owner.people.Get(owner.ctx, local.ID)
+	if err != nil || ownerView.IsFavorite {
+		t.Fatalf("recipient favorite changed owner's favorite: person=%+v err=%v", ownerView, err)
+	}
+	if _, err := recipient.links.MarkMembershipPending(recipient.ctx, recipient.account.ID, local.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.people.DeleteShare(owner.ctx, local.ID, share.ID); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := recipient.links.ListPendingMemberships(recipient.ctx, recipient.account.ID)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("revoked recipient retained membership retry: pending=%v err=%v", pending, err)
+	}
+	pending, err = owner.links.ListPendingMemberships(owner.ctx, owner.account.ID)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("revocation removed owner's pending retry: pending=%v err=%v", pending, err)
+	}
+}
+
+func TestScenario_RevokingShareRemovesRecipientImportRetry(t *testing.T) {
+	for _, recipientLeaves := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recipient_leaves_%t", recipientLeaves), func(t *testing.T) {
+			owner := newScenario(t)
+			recipient := newScenario(t)
+			local, ownerRemote := owner.linked("Ada", "Lovelace")
+			var email string
+			if err := owner.pool.QueryRow(owner.ctx, `SELECT email FROM users WHERE id=$1`, recipient.account.OwnerID).Scan(&email); err != nil {
+				t.Fatal(err)
+			}
+			share, validation, err := owner.people.CreateShare(owner.ctx, local.ID, email)
+			if err != nil || validation.HasErrors() {
+				t.Fatalf("share: validation=%v err=%v", validation, err)
+			}
+			if err := recipient.sync(contactsync.Job{}); err != nil {
+				t.Fatal(err)
+			}
+			link, err := recipient.links.Get(recipient.ctx, recipient.account.ID, local.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := recipient.links.SavePullFailure(recipient.ctx, recipient.account.ID, link.RemoteID, false, "pending"); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.links.SavePullFailure(owner.ctx, owner.account.ID, ownerRemote, false, "pending"); err != nil {
+				t.Fatal(err)
+			}
+			if recipientLeaves {
+				err = recipient.people.LeaveShare(recipient.ctx, local.ID)
+			} else {
+				err = owner.people.DeleteShare(owner.ctx, local.ID, share.ID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			recipientCount, err := recipient.links.CountPullFailures(recipient.ctx, recipient.account.ID)
+			if err != nil || recipientCount != 0 {
+				t.Fatalf("recipient retained import retry: count=%d err=%v", recipientCount, err)
+			}
+			ownerCount, err := owner.links.CountPullFailures(owner.ctx, owner.account.ID)
+			if err != nil || ownerCount != 1 {
+				t.Fatalf("owner import retry was removed: count=%d err=%v", ownerCount, err)
+			}
+		})
+	}
+}
+
+func TestScenario_FailedContactWriteIsNotBlindlyRetried(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Ada", "Lovelace")
+	labels := []string{"Family"}
+	if _, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Labels: &labels, LabelsSet: true}); err != nil || validation.HasErrors() {
+		t.Fatalf("update labels: validation=%v err=%v", validation, err)
+	}
+	sc.server.failNextUpdate(remoteID, 1)
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}); err == nil {
+		t.Fatal("contact write failure was reported as success")
+	}
+	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(remote *googlePerson) {
+		remote.Biographies = []googleBiography{{Value: "Edited in Google"}}
+	})
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("unreconciled contact write was reported as success")
+	}
+	remote, _ := sc.server.get(remoteID)
+	if len(remote.Biographies) != 1 || remote.Biographies[0].Value != "Edited in Google" {
+		t.Fatalf("periodic retry overwrote Google edit: %+v", remote.Biographies)
+	}
+	current, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || current.Notes == nil || *current.Notes != "Edited in Google" || len(current.Labels) != 1 || current.Labels[0] != "Family" {
+		t.Fatalf("pull lost Google edit or pending label: person=%+v err=%v", current, err)
+	}
+	if err := sc.people.Delete(sc.ctx, local.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindDeleted}); err != nil {
+		t.Fatalf("sync deletion after failed write: %v", err)
+	}
+	pending, err := sc.links.ListPendingMemberships(sc.ctx, sc.account.ID)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("deleted contact retained membership retry: pending=%v err=%v", pending, err)
+	}
+}
+
 // --- Scenario 5: delete contact in Google ---
 
 func TestScenario_DeleteInGoogle(t *testing.T) {
@@ -1988,6 +2398,155 @@ func TestScenario_DelayedUpdateExportsCurrentLocalState(t *testing.T) {
 	}
 }
 
+func TestPermanentDeletionDeliversRemoteTombstone(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		purge      bool
+		remoteGone bool
+	}{
+		{name: "hard delete"},
+		{name: "retention purge", purge: true},
+		{name: "already deleted remotely", remoteGone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := newScenario(t)
+			local, remoteID := sc.linked("Grace", "Hopper")
+			jobs := contactsync.NewJobRepository(sc.pool)
+			sc.people = person.NewService(person.NewRepository(sc.pool), contactsync.NewService(jobs))
+			sc.adapter.people = sc.people
+			t.Cleanup(func() {
+				_, _ = sc.pool.Exec(context.Background(), `DELETE FROM sync_jobs WHERE person_id=$1`, local.ID)
+				_, _ = sc.pool.Exec(context.Background(), `DELETE FROM sync_record_links WHERE person_id=$1`, local.ID)
+			})
+			if err := sc.people.Delete(sc.ctx, local.ID); err != nil {
+				t.Fatal(err)
+			}
+			if tc.purge {
+				if _, err := sc.pool.Exec(sc.ctx, `UPDATE persons SET deleted_at=now()-interval '2 days' WHERE id=$1`, local.ID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := sc.people.PurgeExpired(sc.ctx, 24*time.Hour); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := sc.people.HardDelete(sc.ctx, local.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID); err != nil {
+				t.Fatalf("remote link was lost before deletion delivery: %v", err)
+			}
+			pending, err := jobs.ListPending(sc.ctx, 50)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var deletion contactsync.Job
+			for _, job := range pending {
+				if job.PersonID == local.ID && job.Kind == contactsync.ChangeKindHardDeleted {
+					deletion = job
+				}
+			}
+			if deletion.ID == uuid.Nil {
+				t.Fatal("permanent deletion was not queued")
+			}
+			var totalJobs int
+			if err := sc.pool.QueryRow(sc.ctx, `SELECT count(*) FROM sync_jobs WHERE person_id=$1`, local.ID).Scan(&totalJobs); err != nil {
+				t.Fatal(err)
+			}
+			if totalJobs != 1 || deletion.Snapshot.FirstName != "" || deletion.Snapshot.LastName != "" || deletion.Snapshot.DisplayName != "" {
+				t.Fatalf("permanent deletion retained previous jobs or personal data: jobs=%d snapshot=%+v", totalJobs, deletion.Snapshot)
+			}
+			sc.account.SyncCursor = ""
+			if err := sc.sync(contactsync.Job{}); err != nil {
+				t.Fatalf("pull before delete delivery: %v", err)
+			}
+			if _, err := sc.people.Get(sc.ctx, local.ID); !errors.Is(err, person.ErrNotFound) {
+				t.Fatalf("full pull recreated deleted contact: %v", err)
+			}
+			if tc.remoteGone {
+				sc.server.mu.Lock()
+				delete(sc.server.contacts, remoteID)
+				delete(sc.server.versions, remoteID)
+				sc.server.mu.Unlock()
+			}
+			if err := sc.sync(deletion); err != nil {
+				t.Fatalf("sync permanent deletion: %v", err)
+			}
+			if remote, exists := sc.server.get(remoteID); exists && !remote.Metadata.Deleted {
+				t.Fatal("remote contact was not deleted")
+			}
+			if _, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID); !errors.Is(err, contactsync.ErrLinkNotFound) {
+				t.Fatalf("delivered tombstone still has a link: %v", err)
+			}
+			if err := sc.sync(deletion); err != nil {
+				t.Fatalf("repeat permanent deletion: %v", err)
+			}
+			if _, err := sc.people.Get(sc.ctx, local.ID); !errors.Is(err, person.ErrNotFound) {
+				t.Fatalf("deleted local contact reappeared: %v", err)
+			}
+		})
+	}
+}
+
+func TestPermanentDeletionReachesSharedAccounts(t *testing.T) {
+	owner := newScenario(t)
+	recipient := newScenario(t)
+	local, ownerRemoteID := owner.linked("Grace", "Hopper")
+	jobs := contactsync.NewJobRepository(owner.pool)
+	owner.people = person.NewService(person.NewRepository(owner.pool), contactsync.NewService(jobs))
+	owner.adapter.people = owner.people
+
+	var email string
+	if err := owner.pool.QueryRow(owner.ctx, `SELECT email FROM users WHERE id=$1`, recipient.account.OwnerID).Scan(&email); err != nil {
+		t.Fatal(err)
+	}
+	if _, validation, err := owner.people.CreateShare(owner.ctx, local.ID, email); err != nil || validation.HasErrors() {
+		t.Fatalf("share contact: validation=%v err=%v", validation, err)
+	}
+	if err := recipient.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("sync shared contact: %v", err)
+	}
+	recipientLink, err := recipient.links.Get(recipient.ctx, recipient.account.ID, local.ID)
+	if err != nil {
+		t.Fatalf("shared contact link: %v", err)
+	}
+	if err := owner.people.Delete(owner.ctx, local.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.people.HardDelete(owner.ctx, local.ID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = owner.pool.Exec(context.Background(), `DELETE FROM sync_jobs WHERE person_id=$1`, local.ID)
+		_, _ = owner.pool.Exec(context.Background(), `DELETE FROM sync_record_links WHERE person_id=$1`, local.ID)
+	})
+	pending, err := jobs.ListPending(owner.ctx, 50)
+	if err != nil || len(pending) != 1 || pending[0].Kind != contactsync.ChangeKindHardDeleted {
+		t.Fatalf("permanent deletion jobs = %+v, err=%v", pending, err)
+	}
+	if err := owner.sync(pending[0]); err != nil {
+		t.Fatalf("deliver to owner: %v", err)
+	}
+	if _, err := recipient.links.Get(recipient.ctx, recipient.account.ID, local.ID); err != nil {
+		t.Fatalf("recipient link lost before delivery: %v", err)
+	}
+	if err := recipient.sync(pending[0]); err != nil {
+		t.Fatalf("deliver to recipient: %v", err)
+	}
+	for _, entry := range []struct {
+		sc       *scenario
+		remoteID string
+	}{
+		{owner, ownerRemoteID},
+		{recipient, recipientLink.RemoteID},
+	} {
+		if remote, exists := entry.sc.server.get(entry.remoteID); exists && !remote.Metadata.Deleted {
+			t.Errorf("remote contact %s was not deleted", entry.remoteID)
+		}
+		if _, err := entry.sc.links.Get(entry.sc.ctx, entry.sc.account.ID, local.ID); !errors.Is(err, contactsync.ErrLinkNotFound) {
+			t.Errorf("delivered contact still has a link: %v", err)
+		}
+	}
+}
+
 func TestScenario_RestoreDeletedGoogleContact(t *testing.T) {
 	for _, purged := range []bool{false, true} {
 		t.Run(fmt.Sprintf("purged=%t", purged), func(t *testing.T) {
@@ -2106,8 +2665,234 @@ type failingLinkWriteStore struct {
 	err error
 }
 
+type failingPullFailureStore struct {
+	recordLinkStore
+	err error
+}
+
+type failingRelationshipReadService struct {
+	personService
+	err error
+}
+
+type failingNameMatchService struct {
+	personService
+	err error
+}
+
+func (s *failingNameMatchService) FindByExactName(context.Context, string, string) ([]person.Person, error) {
+	return nil, s.err
+}
+
+func TestScenario_UnlinkedImportFailureDefersNewExportsUntilRecovery(t *testing.T) {
+	sc := newScenario(t)
+	stable, stableID := sc.linked("Grace", "Hopper")
+	sc.account.SyncCursor = ""
+	matching := sc.createLocal("Ada", "Lovelace")
+	unrelated := sc.createLocal("Local", "Only")
+	remoteID := sc.server.seed(googlePerson{Names: []googleName{{GivenName: "Ada", FamilyName: "Lovelace"}}})
+	readErr := errors.New("name lookup unavailable")
+	sc.adapter.people = &failingNameMatchService{personService: sc.people, err: readErr}
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("expected unresolved import error")
+	}
+	if len(sc.server.all()) != 2 {
+		t.Fatalf("unlinked contacts exported during unresolved import: %+v", sc.server.all())
+	}
+	if !decodeContactSyncCursor(sc.account.SyncCursor).FullPull {
+		t.Fatal("initial export was not retained for retry")
+	}
+	if err := sc.sync(contactsync.Job{PersonID: matching.ID, Kind: contactsync.ChangeKindUpdated}); !errors.Is(err, ErrSyncInProgress) {
+		t.Fatalf("unlinked job should be deferred: %v", err)
+	}
+	before, _ := sc.server.get(stableID)
+	err := sc.sync(contactsync.Job{PersonID: stable.ID, Kind: contactsync.ChangeKindUpdated})
+	after, _ := sc.server.get(stableID)
+	if err != nil || before.ETag == after.ETag {
+		t.Fatalf("unrelated linked contact did not export: err=%v", err)
+	}
+	sc.adapter.people = sc.people
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry after name lookup recovery: %v", err)
+	}
+	matchLink, err := sc.links.Get(sc.ctx, sc.account.ID, matching.ID)
+	if err != nil || matchLink.RemoteID != remoteID {
+		t.Fatalf("existing remote contact was not matched: link=%+v err=%v", matchLink, err)
+	}
+	if _, err := sc.links.Get(sc.ctx, sc.account.ID, unrelated.ID); err != nil || len(sc.server.all()) != 3 {
+		t.Fatalf("deferred unrelated contact was not exported: err=%v contacts=%+v", err, sc.server.all())
+	}
+}
+
+func (s *failingRelationshipReadService) ListRelationships(context.Context, uuid.UUID) ([]person.RelationshipView, error) {
+	return nil, s.err
+}
+
+func TestScenario_RelationshipReadFailureDoesNotLoseExport(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Grace", "Hopper")
+	before, _ := sc.server.get(remoteID)
+	readErr := errors.New("relationship storage unavailable")
+	sc.adapter.people = &failingRelationshipReadService{personService: sc.people, err: readErr}
+	job := contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}
+	if err := sc.sync(job); !errors.Is(err, readErr) {
+		t.Fatalf("export error = %v, want relationship read failure", err)
+	}
+	after, _ := sc.server.get(remoteID)
+	if before.ETag != after.ETag {
+		t.Fatal("export wrote Google contact despite relationship read failure")
+	}
+	sc.adapter.people = sc.people
+	if err := sc.sync(job); err != nil {
+		t.Fatalf("retry export: %v", err)
+	}
+}
+
+func (s *failingPullFailureStore) SavePullFailure(context.Context, uuid.UUID, string, bool, string) error {
+	return s.err
+}
+
+func TestScenario_PullCursorDoesNotAdvanceWhenRetryCannotBeSaved(t *testing.T) {
+	sc := newScenario(t)
+	sc.server.seed(googlePerson{Names: []googleName{{GivenName: "Healthy", FamilyName: "Contact"}}})
+	bad := sc.server.seed(googlePerson{Names: []googleName{{GivenName: "Bad", FamilyName: "Contact"}}})
+	sc.server.failNextUpdate(bad, 1)
+	storageErr := errors.New("injected retry storage failure")
+	sc.adapter.links = &failingPullFailureStore{recordLinkStore: sc.links, err: storageErr}
+	if err := sc.sync(contactsync.Job{}); !errors.Is(err, storageErr) {
+		t.Fatalf("sync error = %v, want retry storage failure", err)
+	}
+	if sc.account.SyncCursor != "" {
+		t.Fatalf("cursor advanced despite lost retry: %q", sc.account.SyncCursor)
+	}
+	sc.adapter.links = sc.links
+	waiting, err := sc.links.GetByRemoteID(sc.ctx, sc.account.ID, bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: waiting.PersonID, Kind: contactsync.ChangeKindUpdated}); !errors.Is(err, ErrSyncInProgress) {
+		t.Fatalf("job did not wait for untagged import: %v", err)
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("replay after retry storage recovery: %v", err)
+	}
+	people, total, err := sc.people.List(sc.ctx, person.ListParams{Page: 1, PageSize: 10})
+	if err != nil || total != 2 {
+		t.Fatalf("replay created duplicate contacts: total=%d people=%+v err=%v", total, people, err)
+	}
+	link, err := sc.links.GetByRemoteID(sc.ctx, sc.account.ID, bad)
+	if err != nil || link.NeedsTag {
+		t.Fatalf("import tag still pending: link=%+v err=%v", link, err)
+	}
+	session := contactsync.AuthSession{ProviderAccountID: sc.account.ProviderAccountID, AccessToken: "test-access-token"}
+	remote, err := sc.adapter.FetchRecord(sc.ctx, session, bad)
+	if err != nil || fieldString(remote.Record.Fields, "local_id") != link.PersonID.String() {
+		t.Fatalf("replay did not tag imported contact: remote=%+v err=%v", remote, err)
+	}
+}
+
+func TestScenario_MissingRemoteDuringImportRetry(t *testing.T) {
+	for _, localEdit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("local_edit_%t", localEdit), func(t *testing.T) {
+			sc := newScenario(t)
+			local, remoteID := sc.linked("Grace", "Hopper")
+			if err := sc.links.SavePullFailure(sc.ctx, sc.account.ID, remoteID, false, "temporary failure"); err != nil {
+				t.Fatal(err)
+			}
+			if localEdit {
+				note := "edited after import failed"
+				if _, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Notes: &note, NotesSet: true}); err != nil || validation.HasErrors() {
+					t.Fatalf("local edit: validation=%v err=%v", validation, err)
+				}
+			}
+			sc.server.mu.Lock()
+			delete(sc.server.contacts, remoteID)
+			delete(sc.server.versions, remoteID)
+			sc.server.mu.Unlock()
+			if err := sc.sync(contactsync.Job{}); err != nil {
+				t.Fatalf("retry missing remote: %v", err)
+			}
+			updated, err := sc.people.Get(sc.ctx, local.ID)
+			if localEdit {
+				if err != nil || updated.Notes == nil || *updated.Notes != "edited after import failed" {
+					t.Fatalf("newer local edit lost: person=%+v err=%v", updated, err)
+				}
+				link, linkErr := sc.links.Get(sc.ctx, sc.account.ID, local.ID)
+				if linkErr != nil || link.RemoteID == remoteID || len(sc.server.all()) != 1 {
+					t.Fatalf("contact not recreated remotely: link=%+v err=%v", link, linkErr)
+				}
+			} else if !errors.Is(err, person.ErrNotFound) {
+				t.Fatalf("remote deletion did not delete unchanged local contact: person=%+v err=%v", updated, err)
+			}
+		})
+	}
+}
+
+func TestScenario_PullFailuresAreBoundedAndRemovedOnDisconnect(t *testing.T) {
+	sc := newScenario(t)
+	_, err := sc.pool.Exec(sc.ctx, `
+		INSERT INTO sync_pull_failures (sync_account_id, remote_id, last_error, last_attempted_at)
+		SELECT $1, 'people/' || n, 'test', now() - n * interval '1 second'
+		FROM generate_series(1, 101) AS n`, sc.account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := sc.links.ListPullFailures(sc.ctx, sc.account.ID, 100)
+	if err != nil || len(first) != 100 || first[0].RemoteID != "people/101" {
+		t.Fatalf("unexpected first retry batch: count=%d err=%v", len(first), err)
+	}
+	if err := sc.links.SavePullFailure(sc.ctx, sc.account.ID, first[0].RemoteID, false, "still failing"); err != nil {
+		t.Fatal(err)
+	}
+	second, err := sc.links.ListPullFailures(sc.ctx, sc.account.ID, 100)
+	if err != nil || len(second) != 100 || second[99].RemoteID != "people/1" {
+		t.Fatalf("unattempted failure did not enter retry batch: count=%d err=%v", len(second), err)
+	}
+	if err := sc.accounts.Delete(sc.ctx, sc.account.ID); err != nil {
+		t.Fatal(err)
+	}
+	count, err := sc.links.CountPullFailures(sc.ctx, sc.account.ID)
+	if err != nil || count != 0 {
+		t.Fatalf("disconnect left pull failures: count=%d err=%v", count, err)
+	}
+}
+
 func (s *failingLinkWriteStore) Upsert(context.Context, *contactsync.RecordLink) error {
 	return s.err
+}
+
+func TestScenario_ImportRollsBackWhenLinkWriteFails(t *testing.T) {
+	sc := newScenario(t)
+	sc.people = person.NewService(person.NewRepository(sc.pool), contactsync.NewService(contactsync.NewJobRepository(sc.pool)))
+	sc.adapter.people = sc.people
+	remoteID := sc.server.seed(googlePerson{Names: []googleName{{GivenName: "Ada", FamilyName: "Lovelace"}}})
+	linkErr := errors.New("injected link failure")
+	sc.adapter.links = &failingLinkWriteStore{recordLinkStore: sc.links, err: linkErr}
+	session := contactsync.AuthSession{ProviderAccountID: sc.account.ProviderAccountID, AccessToken: "test-access-token"}
+	remote, err := sc.adapter.FetchRecord(sc.ctx, session, remoteID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pending []pendingRelationship
+	if err := sc.adapter.mergeRemoteRecord(sc.ctx, sc.account.ID, session, remote, &pending); !errors.Is(err, linkErr) {
+		t.Fatalf("import error = %v, want link failure", err)
+	}
+	people, total, err := sc.people.List(sc.ctx, person.ListParams{Page: 1, PageSize: 10})
+	if err != nil || total != 0 {
+		t.Fatalf("failed link left imported contact: total=%d people=%+v err=%v", total, people, err)
+	}
+	var jobs int
+	if err := sc.pool.QueryRow(sc.ctx, "SELECT count(*) FROM sync_jobs WHERE owner_id=$1", sc.account.OwnerID).Scan(&jobs); err != nil || jobs != 0 {
+		t.Fatalf("failed link left sync jobs: count=%d err=%v", jobs, err)
+	}
+	sc.adapter.links = sc.links
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("import after recovery: %v", err)
+	}
+	_, total, err = sc.people.List(sc.ctx, person.ListParams{Page: 1, PageSize: 10})
+	if err != nil || total != 1 {
+		t.Fatalf("recovered import count=%d, err=%v", total, err)
+	}
 }
 
 func TestScenario_RestoreReportsLinkFailure(t *testing.T) {
@@ -2327,6 +3112,7 @@ func TestScenario_DeletedInGoogleButEditedLocally(t *testing.T) {
 // without a real Postgres, for a faster companion to the full scenario test
 // above.
 type memLinkStore struct {
+	noopMembershipStore
 	links map[string]*contactsync.RecordLink
 }
 
@@ -2365,6 +3151,11 @@ func (s *memLinkStore) Upsert(_ context.Context, link *contactsync.RecordLink) e
 		}
 	}
 	s.links[linkKey(link.SyncAccountID, link.PersonID)] = link
+	return nil
+}
+
+func (s *memLinkStore) Delete(_ context.Context, accountID, personID uuid.UUID) error {
+	delete(s.links, linkKey(accountID, personID))
 	return nil
 }
 

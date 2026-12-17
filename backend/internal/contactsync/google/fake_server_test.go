@@ -35,6 +35,7 @@ type fakeGoogleServer struct {
 	nextID         int
 	version        int
 	failNext       map[string]int
+	failMembership int
 	blockListGate  chan struct{}
 	blockListReady chan struct{}
 
@@ -87,6 +88,12 @@ func (s *fakeGoogleServer) failNextUpdate(resourceName string, n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failNext[resourceName] = n
+}
+
+func (s *fakeGoogleServer) failNextMemberships(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failMembership = n
 }
 
 // blockNextList makes the very next list-changes request block until release
@@ -467,6 +474,11 @@ func (s *fakeGoogleServer) handleCreateGroup(w http.ResponseWriter, r *http.Requ
 
 // handleModifyGroupMembers serves contactGroups.members.modify.
 func (s *fakeGoogleServer) handleModifyGroupMembers(w http.ResponseWriter, r *http.Request, groupResourceName string) {
+	if s.failMembership > 0 {
+		s.failMembership--
+		http.Error(w, `{"error":{"code":500,"status":"INTERNAL"}}`, http.StatusInternalServerError)
+		return
+	}
 	var body struct {
 		ResourceNamesToAdd    []string `json:"resourceNamesToAdd"`
 		ResourceNamesToRemove []string `json:"resourceNamesToRemove"`

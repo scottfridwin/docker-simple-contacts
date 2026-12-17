@@ -82,7 +82,10 @@ func createSyncTestUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, s
 	if err != nil {
 		t.Fatalf("creating test user %q: %v", subject, err)
 	}
-	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", id) })
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM sync_jobs WHERE owner_id = $1", id)
+		_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", id)
+	})
 	return id
 }
 
@@ -95,6 +98,45 @@ func createSyncTestPerson(t *testing.T, ctx context.Context, pool *pgxpool.Pool,
 	}
 	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM persons WHERE id = $1", id) })
 	return id
+}
+
+func TestPendingMembershipRequiresCurrentPersonRevision(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+	owner := createSyncTestUser(t, ctx, pool, "membership-revision-"+uuid.NewString())
+	personID := createSyncTestPerson(t, ctx, pool, owner)
+	account, err := NewRepository(pool).Create(authn.WithUserID(ctx, owner), &Account{
+		Provider: "google", ProviderAccountID: uuid.NewString(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM sync_accounts WHERE id=$1", account.ID) })
+	links := NewRecordLinkRepository(pool)
+	if _, err := links.MarkMembershipPending(ctx, account.ID, personID); err != nil {
+		t.Fatal(err)
+	}
+	var oldRevision, newRevision time.Time
+	if err := pool.QueryRow(ctx, `SELECT updated_at FROM persons WHERE id=$1`, personID).Scan(&oldRevision); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `UPDATE persons SET updated_at=updated_at+interval '1 second' WHERE id=$1 RETURNING updated_at`, personID).Scan(&newRevision); err != nil {
+		t.Fatal(err)
+	}
+	if err := links.ClearMembershipPending(ctx, account.ID, personID, oldRevision); !errors.Is(err, ErrMembershipRevisionChanged) {
+		t.Fatalf("stale revision returned %v, want ErrMembershipRevisionChanged", err)
+	}
+	pending, err := links.ListPendingMemberships(ctx, account.ID)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("concurrent edit lost pending retry: pending=%v err=%v", pending, err)
+	}
+	if err := links.ClearMembershipPending(ctx, account.ID, personID, newRevision); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = links.ListPendingMemberships(ctx, account.ID)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("current revision did not clear retry: pending=%v err=%v", pending, err)
+	}
 }
 
 func TestRecordLinkBaselineIsolationAndConflicts(t *testing.T) {
@@ -360,6 +402,30 @@ func TestJobRepositoryListPendingRetriesFailedJobsWithBackoff(t *testing.T) {
 	for _, p := range pending {
 		if p.ID == job.ID {
 			t.Fatalf("dead-lettered job was retried past MaxJobAttempts: %+v", p)
+		}
+	}
+}
+
+func TestJobRepositoryDoesNotScheduleSupersededJobs(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+	owner := createSyncTestUser(t, ctx, pool, "superseded-job-owner")
+	ownerCtx := authn.WithUserID(ctx, owner)
+	personID := createSyncTestPerson(t, ctx, pool, owner)
+	jobs := NewJobRepository(pool)
+	job, err := jobs.Create(ownerCtx, &Job{PersonID: personID, Kind: ChangeKindUpdated, Status: JobStatusSuperseded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM sync_jobs WHERE id = $1", job.ID) })
+
+	pending, err := jobs.ListPending(ownerCtx, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range pending {
+		if entry.ID == job.ID {
+			t.Fatal("superseded job was scheduled")
 		}
 	}
 }

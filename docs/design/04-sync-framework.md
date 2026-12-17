@@ -308,3 +308,41 @@ name and is logged. Canonical-name recovery from Google alone is impossible
 without the metadata. Existing local custom fields colliding with the reserved
 prefix are retained; Google export fails explicitly until they are removed.
 
+## Google membership retry
+
+Google contact and group-membership writes are separate operations. Before an
+export, `sync_pending_memberships` records the account and local contact. Once
+the contact write and link are confirmed, a failed membership write can be
+retried independently without overwriting newer Google contact edits. Pending
+local labels, and favorites belonging to the pending account's owner, are not
+replaced by stale pulls; a simultaneous Google edit to those same memberships
+loses to the pending local value. A newer local revision keeps the retry pending.
+Failures before the contact write is confirmed require normal job retry or
+reconciliation; they are not blindly retried by the periodic membership pass.
+Revoking a share removes that recipient's pending entries.
+
+## Google import retry
+
+The local person and provider link for a new import commit together. A link
+also records whether Google still needs its local-ID tag, so replay after a
+failed tag or retry-queue write does not create another person. Failed imports
+are recorded before advancing the page cursor. Each account retries up to 100
+oldest-attempted failures per pull, reports an error while any remain, and
+defers exports for affected linked contacts. Disconnecting an account removes
+its pending imports. While any failed import remains unlinked, unlinked local
+contacts are also deferred because they could match that import. A full-pull
+cursor retains the need to export them after recovery; already-linked unrelated
+contacts can continue syncing. After such a job is delivered, outstanding
+imports are left for the periodic pull rather than causing the delivered job
+to fail and retry.
+
+Relationship reconciliation is still a best-effort second pass: errors or an
+interrupted pull can leave relationships unapplied. The import retry queue does
+not yet persist that separate work.
+
+If a failed import later returns 404, Google no longer provides a deletion
+timestamp. For an owned contact, an unchanged local copy is treated as deleted;
+an edit after the first failure wins and is recreated remotely. This is a
+conservative approximation, not a way to determine the actual order of the
+edit and deletion. For a recipient's shared contact, the missing Google record
+removes the recipient's share, as with other Google deletions.

@@ -20,6 +20,30 @@ import (
 	"github.com/scottfridlund/contacts/backend/internal/person"
 )
 
+func TestModifyGroupMembersRejectsPartialSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"success", `{}`, false},
+		{"missing person", `{"notFoundResourceNames":["people/1"]}`, true},
+		{"last group", `{"canNotRemoveLastContactGroupResourceNames":["people/1"]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			adapter := &Adapter{cfg: Config{PeopleBaseURL: server.URL}, http: server.Client()}
+			err := adapter.modifyGroupMembers(context.Background(), "token", "contactGroups/test", []string{"people/1"}, nil)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("modifyGroupMembers error = %v, wantErr=%v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestExpiredSyncTokenError(t *testing.T) {
 	const expired = `{"error":{"code":400,"status":"FAILED_PRECONDITION","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"EXPIRED_SYNC_TOKEN","domain":"people.googleapis.com"}]}}`
 	for _, tc := range []struct {
@@ -444,7 +468,7 @@ func TestBusinessContactGoogleRoundTrip(t *testing.T) {
 		t.Fatalf("imported business invalid: %v", errs)
 	}
 	adapter := &Adapter{people: &stubPersonService{t: t}}
-	if match, ok := adapter.findUnlinkedMatch(context.Background(), uuid.New(), create); ok || match != nil {
+	if match, ok, err := adapter.findUnlinkedMatch(context.Background(), uuid.New(), create); ok || match != nil || err != nil {
 		t.Fatalf("business unexpectedly matched: %+v", match)
 	}
 }
@@ -798,7 +822,7 @@ func (s *stubPersonService) FindByExactName(context.Context, string, string) ([]
 // run for the account (observed live: account flipped to
 // status=reconnect_required after every periodic sync).
 func TestMergeRemoteRecordSkipsUnknownTombstone(t *testing.T) {
-	adapter := &Adapter{people: &stubPersonService{t: t}, logger: slog.Default()}
+	adapter := &Adapter{people: &stubPersonService{t: t}, links: noopLinkStore{}, logger: slog.Default()}
 	remote := contactsync.ProviderRecord{
 		Record: contactsync.Record{
 			ExternalID: "people/c6126766398320782690",
@@ -823,17 +847,66 @@ func TestMergeRemoteRecordSkipsUnknownTombstone(t *testing.T) {
 // noopLinkStore is a no-op recordLinkStore fake for tests that exercise
 // mergeRemoteRecord's update path, which opportunistically self-heals the
 // remote-record link on every merge.
-type noopLinkStore struct{}
+type noopMembershipStore struct{}
+
+func (noopMembershipStore) InTransaction(ctx context.Context, fn func(context.Context) error) error {
+	return fn(ctx)
+}
+func (noopMembershipStore) MarkTagged(context.Context, uuid.UUID, uuid.UUID, string) error {
+	return nil
+}
+func (noopMembershipStore) SavePullFailure(context.Context, uuid.UUID, string, bool, string) error {
+	return nil
+}
+func (noopMembershipStore) ResolvePullFailure(context.Context, uuid.UUID, string) error {
+	return nil
+}
+func (noopMembershipStore) ListPullFailures(context.Context, uuid.UUID, int) ([]contactsync.PullFailure, error) {
+	return nil, nil
+}
+func (noopMembershipStore) CountPullFailures(context.Context, uuid.UUID) (int, error) {
+	return 0, nil
+}
+func (noopMembershipStore) HasPullFailure(context.Context, uuid.UUID, string) (bool, error) {
+	return false, nil
+}
+func (noopMembershipStore) HasUnlinkedPullFailures(context.Context, uuid.UUID) (bool, error) {
+	return false, nil
+}
+func (noopMembershipStore) MarkMembershipPending(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+	return false, nil
+}
+func (noopMembershipStore) ClearMembershipPending(context.Context, uuid.UUID, uuid.UUID, time.Time) error {
+	return nil
+}
+func (noopMembershipStore) MarkContactSynced(context.Context, uuid.UUID, uuid.UUID) error {
+	return nil
+}
+func (noopMembershipStore) RemoveMembershipPending(context.Context, uuid.UUID, uuid.UUID) error {
+	return nil
+}
+func (noopMembershipStore) ListPendingMemberships(context.Context, uuid.UUID) ([]contactsync.PendingMembership, error) {
+	return nil, nil
+}
+func (noopMembershipStore) PendingMemberships(context.Context, uuid.UUID, uuid.UUID) (bool, bool, error) {
+	return false, false, nil
+}
+
+type noopLinkStore struct{ noopMembershipStore }
 
 func (noopLinkStore) Get(context.Context, uuid.UUID, uuid.UUID) (*contactsync.RecordLink, error) {
-	return nil, errors.New("not found")
+	return nil, contactsync.ErrLinkNotFound
 }
 
 func (noopLinkStore) GetByRemoteID(context.Context, uuid.UUID, string) (*contactsync.RecordLink, error) {
-	return nil, errors.New("not found")
+	return nil, contactsync.ErrLinkNotFound
 }
 
 func (noopLinkStore) Upsert(context.Context, *contactsync.RecordLink) error {
+	return nil
+}
+
+func (noopLinkStore) Delete(context.Context, uuid.UUID, uuid.UUID) error {
 	return nil
 }
 
@@ -880,6 +953,7 @@ func TestMergeRemoteRecordDefersRelationshipReconciliation(t *testing.T) {
 // keyed by remote id, for tests that need GetByRemoteID to return a real
 // link.
 type fakeLinkStore struct {
+	noopMembershipStore
 	byRemoteID map[string]*contactsync.RecordLink
 }
 
@@ -905,6 +979,15 @@ func (s *fakeLinkStore) Upsert(_ context.Context, link *contactsync.RecordLink) 
 		s.byRemoteID = map[string]*contactsync.RecordLink{}
 	}
 	s.byRemoteID[link.RemoteID] = link
+	return nil
+}
+
+func (s *fakeLinkStore) Delete(_ context.Context, accountID, personID uuid.UUID) error {
+	for key, link := range s.byRemoteID {
+		if link.SyncAccountID == accountID && link.PersonID == personID {
+			delete(s.byRemoteID, key)
+		}
+	}
 	return nil
 }
 
@@ -960,6 +1043,22 @@ type fakeAccountStore struct{}
 
 func (f *fakeAccountStore) UpdateSyncState(_ context.Context, a *contactsync.Account) (*contactsync.Account, error) {
 	return a, nil
+}
+
+type failingAccountStore struct{ err error }
+
+func (f *failingAccountStore) UpdateSyncState(context.Context, *contactsync.Account) (*contactsync.Account, error) {
+	return nil, f.err
+}
+
+func TestMarkAccountFailedReportsStatePersistenceError(t *testing.T) {
+	syncErr := errors.New("sync failed")
+	storeErr := errors.New("database unavailable")
+	adapter := &Adapter{accounts: &failingAccountStore{err: storeErr}, logger: slog.Default()}
+	err := adapter.markAccountFailed(context.Background(), &contactsync.Account{ID: uuid.New()}, syncErr)
+	if !errors.Is(err, syncErr) || !errors.Is(err, storeErr) {
+		t.Fatalf("error = %v, want both sync and state persistence errors", err)
+	}
 }
 
 // TestSyncJobScopedCallReturnsRetryableErrorWhenAlreadySyncing guards
@@ -1260,7 +1359,10 @@ func TestAttachRelationsForExport(t *testing.T) {
 	adapter := &Adapter{people: svc, logger: slog.Default()}
 
 	record := contactsync.Record{Fields: map[string]contactsync.FieldState{}}
-	record = adapter.attachRelationsForExport(context.Background(), uuid.New(), time.Now(), record)
+	record, err := adapter.attachRelationsForExport(context.Background(), uuid.New(), time.Now(), record)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	got := fieldLabeledValues(record.Fields, "relations")
 	if len(got) != 1 || got[0].Label != string(person.RelationChild) || got[0].Value != "Kid Name" {
@@ -1280,7 +1382,10 @@ func TestAttachRelationsForExportDedupesNameOnlyDuplicates(t *testing.T) {
 	adapter := &Adapter{people: svc, logger: slog.Default()}
 
 	record := contactsync.Record{Fields: map[string]contactsync.FieldState{}}
-	record = adapter.attachRelationsForExport(context.Background(), uuid.New(), time.Now(), record)
+	record, err := adapter.attachRelationsForExport(context.Background(), uuid.New(), time.Now(), record)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	got := fieldLabeledValues(record.Fields, "relations")
 	if len(got) != 4 {
@@ -1642,12 +1747,7 @@ func TestRetryDelayPrefersRetryAfterOverQuotaWindow(t *testing.T) {
 	}
 }
 
-// TestUpsertRecordRetriesOnceOnETagConflict guards the "Request person.etag
-// is different than the current person.etag" FAILED_PRECONDITION error: it
-// means the contact changed on Google's side between our read and our
-// update, and must be retried once with a freshly-read etag instead of
-// failing the whole sync run.
-func TestUpsertRecordRetriesOnceOnETagConflict(t *testing.T) {
+func TestUpsertRecordDoesNotOverwriteAfterETagConflict(t *testing.T) {
 	getCalls, patchCalls := 0, 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/contactGroups") {
@@ -1669,13 +1769,8 @@ func TestUpsertRecordRetriesOnceOnETagConflict(t *testing.T) {
 			})
 		case http.MethodPatch:
 			patchCalls++
-			if patchCalls == 1 {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(`{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"Request person.etag is different than the current person.etag. Clear local cache and get the latest person."}}`))
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(googlePerson{ResourceName: "people/1", ETag: "etag-final"})
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"Request person.etag is different than the current person.etag. Clear local cache and get the latest person."}}`))
 		default:
 			t.Fatalf("unexpected method %s", r.Method)
 		}
@@ -1688,18 +1783,14 @@ func TestUpsertRecordRetriesOnceOnETagConflict(t *testing.T) {
 		"first_name": {IsSet: true, Value: "Ada"},
 	}}
 
-	out, err := adapter.UpsertRecord(context.Background(), session, record)
-	if err != nil {
-		t.Fatalf("UpsertRecord: %v", err)
+	if _, err := adapter.UpsertRecord(context.Background(), session, record); err == nil {
+		t.Fatal("expected the ETag conflict to be surfaced")
 	}
-	if out.Record.ExternalID != "people/1" {
-		t.Fatalf("out = %+v", out)
+	if getCalls != 1 {
+		t.Fatalf("getCalls = %d, want 1", getCalls)
 	}
-	if getCalls != 2 {
-		t.Fatalf("getCalls = %d, want 2 (initial read + re-read after conflict)", getCalls)
-	}
-	if patchCalls != 2 {
-		t.Fatalf("patchCalls = %d, want 2 (failed attempt + retry)", patchCalls)
+	if patchCalls != 1 {
+		t.Fatalf("patchCalls = %d, want 1 (no stale retry)", patchCalls)
 	}
 }
 

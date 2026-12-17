@@ -270,7 +270,12 @@ link to another contact requires access to both contacts.
 **Delete behavior:** soft delete with recycle-bin semantics. Deleted records are
 excluded from reads and permanently purged after `PURGE_AFTER_DAYS` (default 30)
 by a background job. Restoring a contact queues sync; if its linked Google
-contact was deleted, sync recreates it under a new Google record ID.
+contact was deleted, sync recreates it under a new Google record ID. Permanent
+deletion and retention purge queue deletion of linked Google copies, including
+copies in share recipients' accounts. Delivery is asynchronous and can fail;
+failed jobs follow the normal retry policy. Older jobs containing the deleted
+contact's data are removed, while the deletion job and remote links remain
+available for retry; each remote link is removed after delivery.
 
 **Sharing:** an owner can share an individual contact with another account by
 exact email match (the recipient must have logged in at least once). The
@@ -334,7 +339,21 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
   `starred` system group) maps to `is_favorite`, and vice versa - no other
   system group is ever imported as a label. Removing a label only removes
   the group membership; the underlying Google group itself is never
-  deleted.
+  deleted. If a Google membership write fails after the contact write, sync
+  retains a retry across restarts and protects local labels and the affected
+  viewer's favorite from stale pulls. The local membership wins if the same
+  membership is edited in Google while that retry is pending. Other Google
+  contact edits remain eligible for import.
+- Failed Google contact imports are retained for retry across restarts. Other
+  contacts can continue syncing, and the account reports an error while
+  imports remain unresolved. If Google no longer has a failed owned contact,
+  an unchanged local copy is deleted; a local edit made after the failure is
+  preserved and re-created in Google. For a shared contact, deletion in the
+  recipient's Google account removes that recipient's share. While a failed
+  import has not yet been linked, new exports to that account wait so they
+  cannot create a duplicate; they resume when the import is resolved.
+  Relationship reconciliation remains best-effort and is not included in
+  these durable import retries.
 - Frontend sync panel: connect Google and review sync status from the main app UI
 - Public privacy policy: `GET /privacy`
 - Public homepage purpose page: `GET /` remains readable without authentication and
@@ -419,6 +438,12 @@ The backend logs sync activity as structured JSON to stdout
   configured sync frequency; accounts requiring reconnection are not. Transient
   OAuth token-refresh failures are retried, while revoked credentials require
   reconnecting the Google account.
+- If an initial export fails for an individual contact, other contacts are
+  still attempted and the account reports an error so the full sync can be
+  retried. Google ETag conflicts are reported rather than immediately
+  overwriting a concurrent Google edit with the old payload.
+- Jobs marked `superseded` are retained as history after queue recovery and are
+  not retried; replacement jobs represent the remaining work.
 - `"msg":"reconciling due sync account"` — logged each time the periodic
   reconciliation loop decides an account's configured frequency has elapsed
   and triggers another sync; if you never see this after the initial connect,

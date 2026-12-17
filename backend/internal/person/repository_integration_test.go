@@ -311,8 +311,93 @@ func createTestUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, subje
 	if err != nil {
 		t.Fatalf("creating test user %q: %v", subject, err)
 	}
-	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", id) })
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM sync_jobs WHERE owner_id = $1", id)
+		_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", id)
+	})
 	return id
+}
+
+type rejectingSyncNotifier struct {
+	delegate *contactsync.Service
+	err      error
+}
+
+func (n rejectingSyncNotifier) RecordChanged(ctx context.Context, change contactsync.PersonChange) error {
+	if err := n.delegate.RecordChanged(ctx, change); err != nil {
+		return err
+	}
+	return n.err
+}
+
+func TestContactMutationsRollbackWhenSyncEnqueueFails(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+	owner := createTestUser(t, ctx, pool, "atomic-sync-"+uuid.NewString())
+	ctx = authn.WithUserID(ctx, owner)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM sync_jobs WHERE owner_id = $1`, owner)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM persons WHERE owner_id = $1`, owner)
+	})
+	queue := contactsync.NewService(contactsync.NewJobRepository(pool))
+	repo := NewRepository(pool)
+	normal := NewService(repo, queue)
+	boom := errors.New("injected enqueue failure")
+	reject := NewService(repo, rejectingSyncNotifier{delegate: queue, err: boom})
+
+	if _, _, err := reject.Create(ctx, CreateInput{FirstName: "RolledBack"}); !errors.Is(err, boom) {
+		t.Fatalf("create error = %v, want enqueue error", err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM persons WHERE owner_id=$1`, owner).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("failed create persisted %d people, err=%v", count, err)
+	}
+	created, validation, err := normal.Create(ctx, CreateInput{FirstName: "Original"})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("create: validation=%v err=%v", validation, err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM sync_record_links WHERE person_id=$1`, created.ID)
+	})
+
+	newName := "Changed"
+	if _, _, err := reject.Update(ctx, created.ID, UpdateInput{FirstName: &newName, FirstNameSet: true}); !errors.Is(err, boom) {
+		t.Fatalf("update error = %v, want enqueue error", err)
+	}
+	current, err := normal.Get(ctx, created.ID)
+	if err != nil || current.FirstName != "Original" {
+		t.Fatalf("failed update persisted: person=%+v err=%v", current, err)
+	}
+	if err := reject.Delete(ctx, created.ID); !errors.Is(err, boom) {
+		t.Fatalf("delete error = %v, want enqueue error", err)
+	}
+	if _, err := normal.Get(ctx, created.ID); err != nil {
+		t.Fatalf("failed delete persisted: %v", err)
+	}
+	if err := normal.Delete(ctx, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := reject.Restore(ctx, created.ID); !errors.Is(err, boom) {
+		t.Fatalf("restore error = %v, want enqueue error", err)
+	}
+	if err := reject.HardDelete(ctx, created.ID); !errors.Is(err, boom) {
+		t.Fatalf("hard delete error = %v, want enqueue error", err)
+	}
+	if _, err := repo.GetDeletedByID(ctx, created.ID); err != nil {
+		t.Fatalf("failed restore or hard delete persisted: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE persons SET deleted_at=now()-interval '2 days' WHERE id=$1`, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reject.PurgeExpired(ctx, 24*time.Hour); !errors.Is(err, boom) {
+		t.Fatalf("purge error = %v, want enqueue error", err)
+	}
+	if _, err := repo.GetDeletedByID(ctx, created.ID); err != nil {
+		t.Fatalf("failed purge persisted: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM sync_jobs WHERE owner_id=$1`, owner).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("queue after rolled-back changes = %d, want 2, err=%v", count, err)
+	}
 }
 
 // TestRepositoryRelationships exercises the real UNION-based
@@ -762,7 +847,12 @@ func TestRepositoryRelationshipCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM persons WHERE id = $1", a.ID) })
+	t.Cleanup(func() {
+		if _, err := pool.Exec(ctx, "DELETE FROM sync_jobs WHERE person_id = $1", a.ID); err != nil {
+			t.Errorf("cleaning relationship jobs: %v", err)
+		}
+		_, _ = pool.Exec(ctx, "DELETE FROM persons WHERE id = $1", a.ID)
+	})
 
 	for i := 0; i < MaxRelationshipsPerPerson; i++ {
 		name := fmt.Sprintf("Friend %d", i)
