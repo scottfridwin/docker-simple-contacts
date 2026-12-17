@@ -62,7 +62,17 @@ func createTestUser(t *testing.T, pool *pgxpool.Pool) uuid.UUID {
 	if err != nil {
 		t.Fatalf("creating test user: %v", err)
 	}
-	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DELETE FROM users WHERE id = $1", id) })
+	t.Cleanup(func() {
+		for _, query := range []string{
+			"DELETE FROM sync_jobs WHERE owner_id = $1",
+			"DELETE FROM persons WHERE owner_id = $1",
+			"DELETE FROM users WHERE id = $1",
+		} {
+			if _, err := pool.Exec(context.Background(), query, id); err != nil {
+				t.Errorf("cleaning scenario user: %v", err)
+			}
+		}
+	})
 	return id
 }
 
@@ -2099,6 +2109,155 @@ func TestScenario_DelayedUpdateExportsCurrentLocalState(t *testing.T) {
 	}
 }
 
+func TestPermanentDeletionDeliversRemoteTombstone(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		purge      bool
+		remoteGone bool
+	}{
+		{name: "hard delete"},
+		{name: "retention purge", purge: true},
+		{name: "already deleted remotely", remoteGone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := newScenario(t)
+			local, remoteID := sc.linked("Grace", "Hopper")
+			jobs := contactsync.NewJobRepository(sc.pool)
+			sc.people = person.NewService(person.NewRepository(sc.pool), contactsync.NewService(jobs))
+			sc.adapter.people = sc.people
+			t.Cleanup(func() {
+				_, _ = sc.pool.Exec(context.Background(), `DELETE FROM sync_jobs WHERE person_id=$1`, local.ID)
+				_, _ = sc.pool.Exec(context.Background(), `DELETE FROM sync_record_links WHERE person_id=$1`, local.ID)
+			})
+			if err := sc.people.Delete(sc.ctx, local.ID); err != nil {
+				t.Fatal(err)
+			}
+			if tc.purge {
+				if _, err := sc.pool.Exec(sc.ctx, `UPDATE persons SET deleted_at=now()-interval '2 days' WHERE id=$1`, local.ID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := sc.people.PurgeExpired(sc.ctx, 24*time.Hour); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := sc.people.HardDelete(sc.ctx, local.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID); err != nil {
+				t.Fatalf("remote link was lost before deletion delivery: %v", err)
+			}
+			pending, err := jobs.ListPending(sc.ctx, 50)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var deletion contactsync.Job
+			for _, job := range pending {
+				if job.PersonID == local.ID && job.Kind == contactsync.ChangeKindHardDeleted {
+					deletion = job
+				}
+			}
+			if deletion.ID == uuid.Nil {
+				t.Fatal("permanent deletion was not queued")
+			}
+			var totalJobs int
+			if err := sc.pool.QueryRow(sc.ctx, `SELECT count(*) FROM sync_jobs WHERE person_id=$1`, local.ID).Scan(&totalJobs); err != nil {
+				t.Fatal(err)
+			}
+			if totalJobs != 1 || deletion.Snapshot.FirstName != "" || deletion.Snapshot.LastName != "" || deletion.Snapshot.DisplayName != "" {
+				t.Fatalf("permanent deletion retained previous jobs or personal data: jobs=%d snapshot=%+v", totalJobs, deletion.Snapshot)
+			}
+			sc.account.SyncCursor = ""
+			if err := sc.sync(contactsync.Job{}); err != nil {
+				t.Fatalf("pull before delete delivery: %v", err)
+			}
+			if _, err := sc.people.Get(sc.ctx, local.ID); !errors.Is(err, person.ErrNotFound) {
+				t.Fatalf("full pull recreated deleted contact: %v", err)
+			}
+			if tc.remoteGone {
+				sc.server.mu.Lock()
+				delete(sc.server.contacts, remoteID)
+				delete(sc.server.versions, remoteID)
+				sc.server.mu.Unlock()
+			}
+			if err := sc.sync(deletion); err != nil {
+				t.Fatalf("sync permanent deletion: %v", err)
+			}
+			if remote, exists := sc.server.get(remoteID); exists && !remote.Metadata.Deleted {
+				t.Fatal("remote contact was not deleted")
+			}
+			if _, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID); !errors.Is(err, contactsync.ErrLinkNotFound) {
+				t.Fatalf("delivered tombstone still has a link: %v", err)
+			}
+			if err := sc.sync(deletion); err != nil {
+				t.Fatalf("repeat permanent deletion: %v", err)
+			}
+			if _, err := sc.people.Get(sc.ctx, local.ID); !errors.Is(err, person.ErrNotFound) {
+				t.Fatalf("deleted local contact reappeared: %v", err)
+			}
+		})
+	}
+}
+
+func TestPermanentDeletionReachesSharedAccounts(t *testing.T) {
+	owner := newScenario(t)
+	recipient := newScenario(t)
+	local, ownerRemoteID := owner.linked("Grace", "Hopper")
+	jobs := contactsync.NewJobRepository(owner.pool)
+	owner.people = person.NewService(person.NewRepository(owner.pool), contactsync.NewService(jobs))
+	owner.adapter.people = owner.people
+
+	var email string
+	if err := owner.pool.QueryRow(owner.ctx, `SELECT email FROM users WHERE id=$1`, recipient.account.OwnerID).Scan(&email); err != nil {
+		t.Fatal(err)
+	}
+	if _, validation, err := owner.people.CreateShare(owner.ctx, local.ID, email); err != nil || validation.HasErrors() {
+		t.Fatalf("share contact: validation=%v err=%v", validation, err)
+	}
+	if err := recipient.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("sync shared contact: %v", err)
+	}
+	recipientLink, err := recipient.links.Get(recipient.ctx, recipient.account.ID, local.ID)
+	if err != nil {
+		t.Fatalf("shared contact link: %v", err)
+	}
+	if err := owner.people.Delete(owner.ctx, local.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.people.HardDelete(owner.ctx, local.ID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = owner.pool.Exec(context.Background(), `DELETE FROM sync_jobs WHERE person_id=$1`, local.ID)
+		_, _ = owner.pool.Exec(context.Background(), `DELETE FROM sync_record_links WHERE person_id=$1`, local.ID)
+	})
+	pending, err := jobs.ListPending(owner.ctx, 50)
+	if err != nil || len(pending) != 1 || pending[0].Kind != contactsync.ChangeKindHardDeleted {
+		t.Fatalf("permanent deletion jobs = %+v, err=%v", pending, err)
+	}
+	if err := owner.sync(pending[0]); err != nil {
+		t.Fatalf("deliver to owner: %v", err)
+	}
+	if _, err := recipient.links.Get(recipient.ctx, recipient.account.ID, local.ID); err != nil {
+		t.Fatalf("recipient link lost before delivery: %v", err)
+	}
+	if err := recipient.sync(pending[0]); err != nil {
+		t.Fatalf("deliver to recipient: %v", err)
+	}
+	for _, entry := range []struct {
+		sc       *scenario
+		remoteID string
+	}{
+		{owner, ownerRemoteID},
+		{recipient, recipientLink.RemoteID},
+	} {
+		if remote, exists := entry.sc.server.get(entry.remoteID); exists && !remote.Metadata.Deleted {
+			t.Errorf("remote contact %s was not deleted", entry.remoteID)
+		}
+		if _, err := entry.sc.links.Get(entry.sc.ctx, entry.sc.account.ID, local.ID); !errors.Is(err, contactsync.ErrLinkNotFound) {
+			t.Errorf("delivered contact still has a link: %v", err)
+		}
+	}
+}
+
 func TestScenario_RestoreDeletedGoogleContact(t *testing.T) {
 	for _, purged := range []bool{false, true} {
 		t.Run(fmt.Sprintf("purged=%t", purged), func(t *testing.T) {
@@ -2476,6 +2635,11 @@ func (s *memLinkStore) Upsert(_ context.Context, link *contactsync.RecordLink) e
 		}
 	}
 	s.links[linkKey(link.SyncAccountID, link.PersonID)] = link
+	return nil
+}
+
+func (s *memLinkStore) Delete(_ context.Context, accountID, personID uuid.UUID) error {
+	delete(s.links, linkKey(accountID, personID))
 	return nil
 }
 

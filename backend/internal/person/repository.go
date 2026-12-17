@@ -14,6 +14,7 @@ import (
 
 	"github.com/scottfridlund/contacts/backend/internal/authn"
 	"github.com/scottfridlund/contacts/backend/internal/contactsync"
+	"github.com/scottfridlund/contacts/backend/internal/db"
 )
 
 // ErrNotFound is returned when a Person does not exist or is soft-deleted.
@@ -40,6 +41,39 @@ type repositoryPool interface {
 	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 	Begin(context.Context) (pgx.Tx, error)
 	Ping(context.Context) error
+}
+
+type repositoryExecutor interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	Begin(context.Context) (pgx.Tx, error)
+}
+
+func (r *Repository) executor(ctx context.Context) repositoryExecutor {
+	if tx, ok := db.Transaction(ctx); ok {
+		return tx
+	}
+	return r.pool
+}
+
+// InTransaction commits a contact mutation and its sync notification together.
+func (r *Repository) InTransaction(ctx context.Context, fn func(context.Context) error) error {
+	if _, ok := db.Transaction(ctx); ok {
+		return fn(ctx)
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning contact mutation: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := fn(db.WithTransaction(ctx, tx)); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing contact mutation: %w", err)
+	}
+	return nil
 }
 
 // NewRepository constructs a Repository.
@@ -99,9 +133,9 @@ func (r *Repository) Create(ctx context.Context, p *Person) (*Person, error) {
 		          display_name_override, annotation, created_at, updated_at, deleted_at`
 	var row pgx.Row
 	if owned {
-		row = r.pool.QueryRow(ctx, qOwned, ownerID, p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels, p.DisplayNameOverride, p.Annotation)
+		row = r.executor(ctx).QueryRow(ctx, qOwned, ownerID, p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels, p.DisplayNameOverride, p.Annotation)
 	} else {
-		row = r.pool.QueryRow(ctx, qLegacy, p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels, p.DisplayNameOverride, p.Annotation)
+		row = r.executor(ctx).QueryRow(ctx, qLegacy, p.FirstName, p.MiddleNames, p.LastName, p.Suffix, p.DisplayName, p.Nickname, p.Pronouns, p.Birthdate, p.Emails, p.PhoneNumbers, p.Addresses, p.Organization, p.Notes, p.CustomFields, p.IsFavorite, p.Labels, p.DisplayNameOverride, p.Annotation)
 	}
 	created, err := scanPerson(row)
 	if err != nil {
@@ -124,7 +158,7 @@ func (r *Repository) GetByID(ctx context.Context, id uuid.UUID) (*Person, error)
 		q = strings.Replace(q, "WHERE id = $1", "WHERE id = $1 AND owner_id = $2", 1)
 		args = append(args, ownerID)
 	}
-	person, err := scanPerson(r.pool.QueryRow(ctx, q, args...))
+	person, err := scanPerson(r.executor(ctx).QueryRow(ctx, q, args...))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -149,7 +183,7 @@ func (r *Repository) GetAccessible(ctx context.Context, id uuid.UUID) (*Person, 
 		FROM persons
 		WHERE id = $1 AND deleted_at IS NULL
 		  AND (owner_id = $2 OR EXISTS (SELECT 1 FROM person_shares ps WHERE ps.person_id = persons.id AND ps.shared_with_user_id = $2))`
-	person, err := scanPersonAccessible(r.pool.QueryRow(ctx, q, id, viewerID))
+	person, err := scanPersonAccessible(r.executor(ctx).QueryRow(ctx, q, id, viewerID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -172,7 +206,7 @@ func (r *Repository) GetDeletedByID(ctx context.Context, id uuid.UUID) (*Person,
 		q = strings.Replace(q, "WHERE id = $1", "WHERE id = $1 AND owner_id = $2", 1)
 		args = append(args, ownerID)
 	}
-	person, err := scanPerson(r.pool.QueryRow(ctx, q, args...))
+	person, err := scanPerson(r.executor(ctx).QueryRow(ctx, q, args...))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -321,7 +355,7 @@ func (r *Repository) ListDeleted(ctx context.Context, params ListParams) ([]Pers
 // access) to persist changes.
 func (r *Repository) Update(ctx context.Context, id uuid.UUID, p *Person) (*Person, error) {
 	normalizePersonSlices(p)
-	tx, err := r.pool.Begin(ctx)
+	tx, err := r.executor(ctx).Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("beginning person update: %w", err)
 	}
@@ -420,7 +454,7 @@ func (r *Repository) SoftDelete(ctx context.Context, id uuid.UUID) error {
 		q += ` AND owner_id = $2`
 		args = append(args, ownerID)
 	}
-	tag, err := r.pool.Exec(ctx, q, args...)
+	tag, err := r.executor(ctx).Exec(ctx, q, args...)
 	if err != nil {
 		return fmt.Errorf("soft deleting person: %w", err)
 	}
@@ -439,7 +473,7 @@ func (r *Repository) Restore(ctx context.Context, id uuid.UUID) error {
 		q += ` AND owner_id = $2`
 		args = append(args, ownerID)
 	}
-	tag, err := r.pool.Exec(ctx, q, args...)
+	tag, err := r.executor(ctx).Exec(ctx, q, args...)
 	if err != nil {
 		return fmt.Errorf("restoring person: %w", err)
 	}
@@ -451,17 +485,25 @@ func (r *Repository) Restore(ctx context.Context, id uuid.UUID) error {
 
 // HardDelete permanently removes a soft-deleted Person.
 func (r *Repository) HardDelete(ctx context.Context, id uuid.UUID) error {
-	q := `DELETE FROM persons WHERE id = $1 AND deleted_at IS NOT NULL`
+	q := `WITH target AS (
+		SELECT id FROM persons WHERE id = $1 AND deleted_at IS NOT NULL`
 	args := []any{id}
 	if ownerID, ok := authn.UserID(ctx); ok {
 		q += ` AND owner_id = $2`
 		args = append(args, ownerID)
 	}
-	tag, err := r.pool.Exec(ctx, q, args...)
-	if err != nil {
+	q += ` FOR UPDATE
+	), removed_jobs AS (
+		DELETE FROM sync_jobs WHERE person_id IN (SELECT id FROM target)
+	), removed AS (
+		DELETE FROM persons WHERE id IN (SELECT id FROM target) RETURNING id
+	)
+	SELECT count(*) FROM removed`
+	var count int
+	if err := r.executor(ctx).QueryRow(ctx, q, args...).Scan(&count); err != nil {
 		return fmt.Errorf("permanently deleting person: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
+	if count == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -471,9 +513,16 @@ func (r *Repository) HardDelete(ctx context.Context, id uuid.UUID) error {
 // returns the id and owner of every purged record, so the caller can notify
 // sync (deleting the corresponding remote contact, if any) for each one.
 func (r *Repository) PurgeExpired(ctx context.Context, olderThan time.Duration) ([]Person, error) {
-	const q = `DELETE FROM persons WHERE deleted_at IS NOT NULL AND deleted_at < $1 RETURNING id, owner_id`
+	const q = `WITH target AS (
+		SELECT id FROM persons WHERE deleted_at IS NOT NULL AND deleted_at < $1 FOR UPDATE
+	), removed_jobs AS (
+		DELETE FROM sync_jobs WHERE person_id IN (SELECT id FROM target)
+	), removed AS (
+		DELETE FROM persons WHERE id IN (SELECT id FROM target) RETURNING id, owner_id
+	)
+	SELECT id, owner_id FROM removed`
 	cutoff := time.Now().Add(-olderThan)
-	rows, err := r.pool.Query(ctx, q, cutoff)
+	rows, err := r.executor(ctx).Query(ctx, q, cutoff)
 	if err != nil {
 		return nil, fmt.Errorf("purging expired persons: %w", err)
 	}

@@ -82,7 +82,10 @@ func createSyncTestUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, s
 	if err != nil {
 		t.Fatalf("creating test user %q: %v", subject, err)
 	}
-	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", id) })
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM sync_jobs WHERE owner_id = $1", id)
+		_, _ = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", id)
+	})
 	return id
 }
 

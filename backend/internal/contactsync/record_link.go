@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -85,6 +86,14 @@ func (r *RecordLinkRepository) Upsert(ctx context.Context, link *RecordLink) err
 		RETURNING id, created_at, updated_at`
 	return r.pool.QueryRow(ctx, q, link.SyncAccountID, link.PersonID, link.RemoteID, link.RemoteUpdatedAt).
 		Scan(&link.ID, &link.CreatedAt, &link.UpdatedAt)
+}
+
+// Delete removes a mapping after its remote tombstone has been delivered.
+func (r *RecordLinkRepository) Delete(ctx context.Context, syncAccountID, personID uuid.UUID) error {
+	if _, err := r.pool.Exec(ctx, `DELETE FROM sync_record_links WHERE sync_account_id = $1 AND person_id = $2`, syncAccountID, personID); err != nil {
+		return fmt.Errorf("deleting sync record link: %w", err)
+	}
+	return nil
 }
 
 // SetBaseline stores an object only if the remote mapping and revision are unchanged.

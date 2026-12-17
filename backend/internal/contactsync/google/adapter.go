@@ -74,6 +74,7 @@ type recordLinkStore interface {
 	Get(ctx context.Context, syncAccountID, personID uuid.UUID) (*contactsync.RecordLink, error)
 	GetByRemoteID(ctx context.Context, syncAccountID uuid.UUID, remoteID string) (*contactsync.RecordLink, error)
 	Upsert(ctx context.Context, link *contactsync.RecordLink) error
+	Delete(ctx context.Context, syncAccountID, personID uuid.UUID) error
 }
 
 type personService interface {
@@ -623,7 +624,12 @@ func (a *Adapter) DeleteRecord(ctx context.Context, session contactsync.AuthSess
 		a.logger.Info("dry run: skipping google delete", "external_id", remoteID)
 		return nil
 	}
-	return a.delete(ctx, session.AccessToken, "/"+remoteID+":deleteContact")
+	err := a.delete(ctx, session.AccessToken, "/"+remoteID+":deleteContact")
+	var apiErr *apiError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+		return nil
+	}
+	return err
 }
 
 // Sync performs two-way synchronization for the current job and account state.
@@ -1101,7 +1107,16 @@ func (a *Adapter) reconcileRelationships(ctx context.Context, personID uuid.UUID
 }
 
 func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session contactsync.AuthSession, job contactsync.Job) error {
-	remoteID := a.remoteIDFor(ctx, accountID, job.PersonID)
+	remoteID := ""
+	if a.links != nil {
+		link, err := a.links.Get(ctx, accountID, job.PersonID)
+		if err != nil && !errors.Is(err, contactsync.ErrLinkNotFound) {
+			return fmt.Errorf("loading google link for person %s: %w", job.PersonID, err)
+		}
+		if err == nil {
+			remoteID = link.RemoteID
+		}
+	}
 	if job.Kind == contactsync.ChangeKindDeleted || job.Kind == contactsync.ChangeKindHardDeleted {
 		if _, err := a.people.Get(ctx, job.PersonID); err == nil {
 			a.logger.Info("skipping deletion for restored person", "account_id", accountID, "person_id", job.PersonID)
@@ -1109,7 +1124,13 @@ func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session
 		} else if !errors.Is(err, person.ErrNotFound) {
 			return fmt.Errorf("checking deletion for person %s: %w", job.PersonID, err)
 		}
-		return a.DeleteRecord(ctx, session, remoteID)
+		if err := a.DeleteRecord(ctx, session, remoteID); err != nil {
+			return err
+		}
+		if job.Kind == contactsync.ChangeKindHardDeleted && remoteID != "" && !a.cfg.DryRun {
+			return a.links.Delete(ctx, accountID, job.PersonID)
+		}
+		return nil
 	}
 	current, err := a.people.Get(ctx, job.PersonID)
 	if err != nil {
@@ -1390,10 +1411,17 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 	// since the doomed recreate's own link write always loses to the
 	// existing (account_id, remote_id) row on a unique-constraint conflict.
 	if existingID, ok := a.personIDForRemote(ctx, accountID, remote.Record.ExternalID); ok {
-		if existing, err := a.people.Get(ctx, existingID); err == nil {
-			a.logger.Info("google sync mergeRemoteRecord: matched existing local person by remote link", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", existing.ID, "tagged_local_id", localID)
-			return a.reconcileExisting(ctx, accountID, session, existing, remoteModel, remote, pending)
+		existing, err := a.people.Get(ctx, existingID)
+		if errors.Is(err, person.ErrNotFound) {
+			// A deleted contact can remain linked until its delete job runs.
+			// Do not recreate it from an older remote copy in the meantime.
+			return nil
 		}
+		if err != nil {
+			return fmt.Errorf("loading linked local person %s: %w", existingID, err)
+		}
+		a.logger.Info("google sync mergeRemoteRecord: matched existing local person by remote link", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", existing.ID, "tagged_local_id", localID)
+		return a.reconcileExisting(ctx, accountID, session, existing, remoteModel, remote, pending)
 	}
 	if (fieldBool(remote.Record.Fields, "invalid_name_presentation") || fieldBool(remote.Record.Fields, "name_presentation_suffix_conflict") || fieldBool(remote.Record.Fields, "name_presentation_override_conflict")) && !remote.Record.Tombstone.Deleted {
 		return fmt.Errorf("invalid or conflicting google name presentation metadata for %s", remote.Record.ExternalID)

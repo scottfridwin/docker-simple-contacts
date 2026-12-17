@@ -837,6 +837,10 @@ func (noopLinkStore) Upsert(context.Context, *contactsync.RecordLink) error {
 	return nil
 }
 
+func (noopLinkStore) Delete(context.Context, uuid.UUID, uuid.UUID) error {
+	return nil
+}
+
 func TestMergeRemoteRecordDefersRelationshipReconciliation(t *testing.T) {
 	localID := uuid.New()
 	local := &person.Person{ID: localID, FirstName: "Ada", LastName: "Lovelace", UpdatedAt: time.Now().Add(-time.Hour)}
@@ -905,6 +909,15 @@ func (s *fakeLinkStore) Upsert(_ context.Context, link *contactsync.RecordLink) 
 		s.byRemoteID = map[string]*contactsync.RecordLink{}
 	}
 	s.byRemoteID[link.RemoteID] = link
+	return nil
+}
+
+func (s *fakeLinkStore) Delete(_ context.Context, accountID, personID uuid.UUID) error {
+	for key, link := range s.byRemoteID {
+		if link.SyncAccountID == accountID && link.PersonID == personID {
+			delete(s.byRemoteID, key)
+		}
+	}
 	return nil
 }
 

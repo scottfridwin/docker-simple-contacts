@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/scottfridlund/contacts/backend/internal/authn"
+	"github.com/scottfridlund/contacts/backend/internal/db"
 )
 
 // JobRepository persists per-record sync jobs.
@@ -54,10 +55,14 @@ func (r *JobRepository) Create(ctx context.Context, job *Job) (*Job, error) {
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id, owner_id, person_id, kind, snapshot, status, attempts, last_error, processed_at, created_at, updated_at, origin_account_id`
 	var row pgx.Row
+	queryRow := r.pool.QueryRow
+	if tx, ok := db.Transaction(ctx); ok {
+		queryRow = tx.QueryRow
+	}
 	if owned {
-		row = r.pool.QueryRow(ctx, qOwned, ownerID, job.PersonID, string(job.Kind), snapshot, job.Status, job.Attempts, job.LastError, job.ProcessedAt, job.OriginAccountID)
+		row = queryRow(ctx, qOwned, ownerID, job.PersonID, string(job.Kind), snapshot, job.Status, job.Attempts, job.LastError, job.ProcessedAt, job.OriginAccountID)
 	} else {
-		row = r.pool.QueryRow(ctx, qLegacy, job.PersonID, string(job.Kind), snapshot, job.Status, job.Attempts, job.LastError, job.ProcessedAt, job.OriginAccountID)
+		row = queryRow(ctx, qLegacy, job.PersonID, string(job.Kind), snapshot, job.Status, job.Attempts, job.LastError, job.ProcessedAt, job.OriginAccountID)
 	}
 	return scanJob(row)
 }

@@ -1,0 +1,2 @@
+ALTER TABLE sync_jobs DROP CONSTRAINT sync_jobs_person_id_fkey;
+ALTER TABLE sync_record_links DROP CONSTRAINT sync_record_links_person_id_fkey;

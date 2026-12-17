@@ -3,6 +3,7 @@ package person
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"time"
@@ -70,6 +71,17 @@ func NewService(repo store, notifier ...syncNotifier) *Service {
 	return svc
 }
 
+func (s *Service) mutate(ctx context.Context, fn func(context.Context) error) error {
+	if s.notifier != nil {
+		if repo, ok := s.repo.(interface {
+			InTransaction(context.Context, func(context.Context) error) error
+		}); ok {
+			return repo.InTransaction(ctx, fn)
+		}
+	}
+	return fn(ctx)
+}
+
 // Create validates the input, derives the display name when absent, and stores
 // the Person.
 func (s *Service) Create(ctx context.Context, in CreateInput) (*Person, ValidationErrors, error) {
@@ -124,11 +136,19 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Person, Validati
 		Labels:              labels,
 		IsFavorite:          in.IsFavorite,
 	}
-	created, err := s.repo.Create(ctx, p)
-	if err == nil {
-		s.notify(ctx, contactsync.ChangeKindCreated, created)
+	var created *Person
+	err := s.mutate(ctx, func(ctx context.Context) error {
+		var err error
+		created, err = s.repo.Create(ctx, p)
+		if err != nil {
+			return err
+		}
+		return s.notify(ctx, contactsync.ChangeKindCreated, created)
+	})
+	if err != nil {
+		return nil, nil, err
 	}
-	return created, nil, err
+	return created, nil, nil
 }
 
 func normalizePresentationField(value *string) *string {
@@ -203,15 +223,23 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*Pe
 		current.ExpectedUpdatedAt = in.ExpectedUpdatedAt
 	}
 	current.FavoriteSet = in.IsFavoriteSet && in.IsFavorite != nil
-	updated, err := s.repo.Update(ctx, id, current)
-	if err == nil {
+	var updated *Person
+	err = s.mutate(ctx, func(ctx context.Context) error {
+		var err error
+		updated, err = s.repo.Update(ctx, id, current)
+		if err != nil {
+			return err
+		}
 		// Ownership doesn't change from an edit; carry it over rather than
 		// re-querying it.
 		updated.IsOwner = current.IsOwner
 		updated.OwnerDisplayName = current.OwnerDisplayName
-		s.notify(ctx, contactsync.ChangeKindUpdated, updated)
+		return s.notify(ctx, contactsync.ChangeKindUpdated, updated)
+	})
+	if err != nil {
+		return nil, nil, err
 	}
-	return updated, nil, err
+	return updated, nil, nil
 }
 
 // Delete soft-deletes a Person.
@@ -220,12 +248,13 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 	if err != nil {
 		return err
 	}
-	if err := s.repo.SoftDelete(ctx, id); err != nil {
-		return err
-	}
-	current.DeletedAt = timePtr(time.Now())
-	s.notify(ctx, contactsync.ChangeKindDeleted, current)
-	return nil
+	return s.mutate(ctx, func(ctx context.Context) error {
+		if err := s.repo.SoftDelete(ctx, id); err != nil {
+			return err
+		}
+		current.DeletedAt = timePtr(time.Now())
+		return s.notify(ctx, contactsync.ChangeKindDeleted, current)
+	})
 }
 
 // Restore makes a soft-deleted Person visible again.
@@ -234,12 +263,13 @@ func (s *Service) Restore(ctx context.Context, id uuid.UUID) error {
 	if err != nil {
 		return err
 	}
-	if err := s.repo.Restore(ctx, id); err != nil {
-		return err
-	}
-	deleted.DeletedAt = nil
-	s.notify(ctx, contactsync.ChangeKindRestored, deleted)
-	return nil
+	return s.mutate(ctx, func(ctx context.Context) error {
+		if err := s.repo.Restore(ctx, id); err != nil {
+			return err
+		}
+		deleted.DeletedAt = nil
+		return s.notify(ctx, contactsync.ChangeKindRestored, deleted)
+	})
 }
 
 // HardDelete permanently removes a soft-deleted Person.
@@ -248,11 +278,12 @@ func (s *Service) HardDelete(ctx context.Context, id uuid.UUID) error {
 	if err != nil {
 		return err
 	}
-	if err := s.repo.HardDelete(ctx, id); err != nil {
-		return err
-	}
-	s.notify(ctx, contactsync.ChangeKindHardDeleted, deleted)
-	return nil
+	return s.mutate(ctx, func(ctx context.Context) error {
+		if err := s.repo.HardDelete(ctx, id); err != nil {
+			return err
+		}
+		return s.notify(ctx, contactsync.ChangeKindHardDeleted, deleted)
+	})
 }
 
 // PurgeExpired removes soft-deleted records older than the retention window.
@@ -261,12 +292,22 @@ func (s *Service) HardDelete(ctx context.Context, id uuid.UUID) error {
 // too - otherwise a purged contact's stale local-ID metadata would make it
 // look "missing locally" on the next pull and get silently recreated.
 func (s *Service) PurgeExpired(ctx context.Context, olderThan time.Duration) (int64, error) {
-	purged, err := s.repo.PurgeExpired(ctx, olderThan)
+	var purged []Person
+	err := s.mutate(ctx, func(ctx context.Context) error {
+		var err error
+		purged, err = s.repo.PurgeExpired(ctx, olderThan)
+		if err != nil {
+			return err
+		}
+		for i := range purged {
+			if err := s.notify(ctx, contactsync.ChangeKindHardDeleted, &purged[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return 0, err
-	}
-	for i := range purged {
-		s.notify(ctx, contactsync.ChangeKindHardDeleted, &purged[i])
 	}
 	return int64(len(purged)), nil
 }
@@ -370,8 +411,7 @@ func (s *Service) ReplacePhotoIfRevision(ctx context.Context, personID uuid.UUID
 	if err != nil {
 		return err
 	}
-	s.notify(ctx, contactsync.ChangeKindUpdated, current)
-	return nil
+	return s.notify(ctx, contactsync.ChangeKindUpdated, current)
 }
 
 // UpsertPhoto stores an image imported from a sync provider.
@@ -385,7 +425,7 @@ func (s *Service) UpsertPhoto(ctx context.Context, personID uuid.UUID, data []by
 	}
 	current, err := s.repo.GetAccessible(ctx, personID)
 	if err == nil {
-		s.notify(ctx, contactsync.ChangeKindUpdated, current)
+		return s.notify(ctx, contactsync.ChangeKindUpdated, current)
 	}
 	return nil
 }
@@ -401,7 +441,7 @@ func (s *Service) DeletePhoto(ctx context.Context, personID uuid.UUID) error {
 	}
 	current, err := s.repo.GetAccessible(ctx, personID)
 	if err == nil {
-		s.notify(ctx, contactsync.ChangeKindUpdated, current)
+		return s.notify(ctx, contactsync.ChangeKindUpdated, current)
 	}
 	return nil
 }
@@ -542,9 +582,9 @@ func applyUpdate(current *Person, in UpdateInput) {
 	current.DisplayName = PresentationName(current.FirstName, current.LastName, current.Suffix, current.Nickname, current.Organization, current.DisplayNameOverride, current.Annotation)
 }
 
-func (s *Service) notify(ctx context.Context, kind contactsync.ChangeKind, p *Person) {
+func (s *Service) notify(ctx context.Context, kind contactsync.ChangeKind, p *Person) error {
 	if s.notifier == nil || p == nil {
-		return
+		return nil
 	}
 	ownerID, ok := authn.UserID(ctx)
 	if !ok && p.OwnerID != nil {
@@ -566,6 +606,9 @@ func (s *Service) notify(ctx context.Context, kind contactsync.ChangeKind, p *Pe
 		Snapshot:  p.Snapshot(ownerPtr),
 		ChangedAt: time.Now(),
 	}
+	if kind == contactsync.ChangeKindHardDeleted {
+		change.Snapshot = contactsync.PersonSnapshot{ID: p.ID, OwnerID: ownerPtr}
+	}
 	// A change pulled in from a sync account must still propagate onward to
 	// any OTHER linked/shared accounts (e.g. a contact edited directly in
 	// G1 should still reach G2) - it must not be dropped entirely just
@@ -576,7 +619,10 @@ func (s *Service) notify(ctx context.Context, kind contactsync.ChangeKind, p *Pe
 	if originID, ok := contactsync.SyncOriginAccountID(ctx); ok {
 		change.OriginAccountID = &originID
 	}
-	_ = s.notifier.RecordChanged(ctx, change)
+	if err := s.notifier.RecordChanged(ctx, change); err != nil {
+		return fmt.Errorf("recording contact sync change: %w", err)
+	}
+	return nil
 }
 
 func timePtr(t time.Time) *time.Time { return &t }

@@ -270,7 +270,12 @@ link to another contact requires access to both contacts.
 **Delete behavior:** soft delete with recycle-bin semantics. Deleted records are
 excluded from reads and permanently purged after `PURGE_AFTER_DAYS` (default 30)
 by a background job. Restoring a contact queues sync; if its linked Google
-contact was deleted, sync recreates it under a new Google record ID.
+contact was deleted, sync recreates it under a new Google record ID. Permanent
+deletion and retention purge queue deletion of linked Google copies, including
+copies in share recipients' accounts. Delivery is asynchronous and can fail;
+failed jobs follow the normal retry policy. Older jobs containing the deleted
+contact's data are removed, while the deletion job and remote links remain
+available for retry; each remote link is removed after delivery.
 
 **Sharing:** an owner can share an individual contact with another account by
 exact email match (the recipient must have logged in at least once). The
