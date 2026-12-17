@@ -321,3 +321,19 @@ Failures before the contact write is confirmed require normal job retry or
 reconciliation; they are not blindly retried by the periodic membership pass.
 Revoking a share removes that recipient's pending entries.
 
+## Google import retry
+
+The local person and provider link for a new import commit together. A link
+also records whether Google still needs its local-ID tag, so replay after a
+failed tag or retry-queue write does not create another person. Failed imports
+are recorded before advancing the page cursor. Each account retries up to 100
+oldest-attempted failures per pull, reports an error while any remain, and
+defers exports for affected linked contacts. Disconnecting an account removes
+its pending imports.
+
+If a failed import later returns 404, Google no longer provides a deletion
+timestamp. For an owned contact, an unchanged local copy is treated as deleted;
+an edit after the first failure wins and is recreated remotely. This is a
+conservative approximation, not a way to determine the actual order of the
+edit and deletion. For a recipient's shared contact, the missing Google record
+removes the recipient's share, as with other Google deletions.

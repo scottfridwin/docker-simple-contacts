@@ -344,6 +344,12 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
   viewer's favorite from stale pulls. The local membership wins if the same
   membership is edited in Google while that retry is pending. Other Google
   contact edits remain eligible for import.
+- Failed Google contact imports are retained for retry across restarts. Other
+  contacts can continue syncing, and the account reports an error while
+  imports remain unresolved. If Google no longer has a failed owned contact,
+  an unchanged local copy is deleted; a local edit made after the failure is
+  preserved and re-created in Google. For a shared contact, deletion in the
+  recipient's Google account removes that recipient's share.
 - Frontend sync panel: connect Google and review sync status from the main app UI
 - Public privacy policy: `GET /privacy`
 - Public homepage purpose page: `GET /` remains readable without authentication and

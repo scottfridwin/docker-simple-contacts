@@ -746,7 +746,7 @@ components:
         scope: { type: string }
         sync_cursor: { type: string }
         sync_frequency_minutes: { type: integer }
-        status: { type: string }
+        status: { type: string, description: 'Reports error while Google contact imports remain pending retry.' }
         last_synced_at: { type: string, format: date-time, nullable: true }
         last_error: { type: string, nullable: true }
         created_at: { type: string, format: date-time }

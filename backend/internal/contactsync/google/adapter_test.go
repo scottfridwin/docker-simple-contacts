@@ -468,7 +468,7 @@ func TestBusinessContactGoogleRoundTrip(t *testing.T) {
 		t.Fatalf("imported business invalid: %v", errs)
 	}
 	adapter := &Adapter{people: &stubPersonService{t: t}}
-	if match, ok := adapter.findUnlinkedMatch(context.Background(), uuid.New(), create); ok || match != nil {
+	if match, ok, err := adapter.findUnlinkedMatch(context.Background(), uuid.New(), create); ok || match != nil || err != nil {
 		t.Fatalf("business unexpectedly matched: %+v", match)
 	}
 }
@@ -822,7 +822,7 @@ func (s *stubPersonService) FindByExactName(context.Context, string, string) ([]
 // run for the account (observed live: account flipped to
 // status=reconnect_required after every periodic sync).
 func TestMergeRemoteRecordSkipsUnknownTombstone(t *testing.T) {
-	adapter := &Adapter{people: &stubPersonService{t: t}, logger: slog.Default()}
+	adapter := &Adapter{people: &stubPersonService{t: t}, links: noopLinkStore{}, logger: slog.Default()}
 	remote := contactsync.ProviderRecord{
 		Record: contactsync.Record{
 			ExternalID: "people/c6126766398320782690",
@@ -849,6 +849,27 @@ func TestMergeRemoteRecordSkipsUnknownTombstone(t *testing.T) {
 // remote-record link on every merge.
 type noopMembershipStore struct{}
 
+func (noopMembershipStore) InTransaction(ctx context.Context, fn func(context.Context) error) error {
+	return fn(ctx)
+}
+func (noopMembershipStore) MarkTagged(context.Context, uuid.UUID, uuid.UUID, string) error {
+	return nil
+}
+func (noopMembershipStore) SavePullFailure(context.Context, uuid.UUID, string, bool, string) error {
+	return nil
+}
+func (noopMembershipStore) ResolvePullFailure(context.Context, uuid.UUID, string) error {
+	return nil
+}
+func (noopMembershipStore) ListPullFailures(context.Context, uuid.UUID, int) ([]contactsync.PullFailure, error) {
+	return nil, nil
+}
+func (noopMembershipStore) CountPullFailures(context.Context, uuid.UUID) (int, error) {
+	return 0, nil
+}
+func (noopMembershipStore) HasPullFailure(context.Context, uuid.UUID, string) (bool, error) {
+	return false, nil
+}
 func (noopMembershipStore) MarkMembershipPending(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
 	return false, nil
 }
@@ -871,11 +892,11 @@ func (noopMembershipStore) PendingMemberships(context.Context, uuid.UUID, uuid.U
 type noopLinkStore struct{ noopMembershipStore }
 
 func (noopLinkStore) Get(context.Context, uuid.UUID, uuid.UUID) (*contactsync.RecordLink, error) {
-	return nil, errors.New("not found")
+	return nil, contactsync.ErrLinkNotFound
 }
 
 func (noopLinkStore) GetByRemoteID(context.Context, uuid.UUID, string) (*contactsync.RecordLink, error) {
-	return nil, errors.New("not found")
+	return nil, contactsync.ErrLinkNotFound
 }
 
 func (noopLinkStore) Upsert(context.Context, *contactsync.RecordLink) error {
