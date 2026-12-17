@@ -1356,7 +1356,10 @@ func TestAttachRelationsForExport(t *testing.T) {
 	adapter := &Adapter{people: svc, logger: slog.Default()}
 
 	record := contactsync.Record{Fields: map[string]contactsync.FieldState{}}
-	record = adapter.attachRelationsForExport(context.Background(), uuid.New(), time.Now(), record)
+	record, err := adapter.attachRelationsForExport(context.Background(), uuid.New(), time.Now(), record)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	got := fieldLabeledValues(record.Fields, "relations")
 	if len(got) != 1 || got[0].Label != string(person.RelationChild) || got[0].Value != "Kid Name" {
@@ -1376,7 +1379,10 @@ func TestAttachRelationsForExportDedupesNameOnlyDuplicates(t *testing.T) {
 	adapter := &Adapter{people: svc, logger: slog.Default()}
 
 	record := contactsync.Record{Fields: map[string]contactsync.FieldState{}}
-	record = adapter.attachRelationsForExport(context.Background(), uuid.New(), time.Now(), record)
+	record, err := adapter.attachRelationsForExport(context.Background(), uuid.New(), time.Now(), record)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	got := fieldLabeledValues(record.Fields, "relations")
 	if len(got) != 4 {

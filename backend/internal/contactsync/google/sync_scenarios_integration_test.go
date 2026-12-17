@@ -2623,6 +2623,35 @@ type failingPullFailureStore struct {
 	err error
 }
 
+type failingRelationshipReadService struct {
+	personService
+	err error
+}
+
+func (s *failingRelationshipReadService) ListRelationships(context.Context, uuid.UUID) ([]person.RelationshipView, error) {
+	return nil, s.err
+}
+
+func TestScenario_RelationshipReadFailureDoesNotLoseExport(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Grace", "Hopper")
+	before, _ := sc.server.get(remoteID)
+	readErr := errors.New("relationship storage unavailable")
+	sc.adapter.people = &failingRelationshipReadService{personService: sc.people, err: readErr}
+	job := contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}
+	if err := sc.sync(job); !errors.Is(err, readErr) {
+		t.Fatalf("export error = %v, want relationship read failure", err)
+	}
+	after, _ := sc.server.get(remoteID)
+	if before.ETag != after.ETag {
+		t.Fatal("export wrote Google contact despite relationship read failure")
+	}
+	sc.adapter.people = sc.people
+	if err := sc.sync(job); err != nil {
+		t.Fatalf("retry export: %v", err)
+	}
+}
+
 func (s *failingPullFailureStore) SavePullFailure(context.Context, uuid.UUID, string, bool, string) error {
 	return s.err
 }

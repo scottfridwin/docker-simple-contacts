@@ -820,11 +820,10 @@ type pendingRelationship struct {
 // relationships can't be populated by the plain Person.Snapshot()/
 // personToRecord() path - they require a database join, not just the
 // person's own row.
-func (a *Adapter) attachRelationsForExport(ctx context.Context, personID uuid.UUID, updatedAt time.Time, record contactsync.Record) contactsync.Record {
+func (a *Adapter) attachRelationsForExport(ctx context.Context, personID uuid.UUID, updatedAt time.Time, record contactsync.Record) (contactsync.Record, error) {
 	views, err := a.people.ListRelationships(ctx, personID)
 	if err != nil {
-		a.logger.Warn("failed to load relationships for export", "person_id", personID, "error", err)
-		return record
+		return record, fmt.Errorf("loading relationships for person %s: %w", personID, err)
 	}
 	relations := make([]contactsync.LabeledValue, 0, len(views))
 	seen := make(map[relationshipViewKey]struct{}, len(views))
@@ -845,7 +844,7 @@ func (a *Adapter) attachRelationsForExport(ctx context.Context, personID uuid.UU
 		relations = append(relations, contactsync.LabeledValue{Label: string(v.Type), Value: name})
 	}
 	record.Fields["relations"] = contactsync.FieldState{IsSet: true, Value: relations, UpdatedAt: updatedAt}
-	return record
+	return record, nil
 }
 
 func (a *Adapter) attachPhotoForExport(ctx context.Context, personID uuid.UUID, record contactsync.Record) contactsync.Record {
@@ -1202,7 +1201,10 @@ func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session
 	}
 	record := snapshotToRecord(current.Snapshot(current.OwnerID))
 	record.ExternalID = remoteID
-	record = a.attachRelationsForExport(ctx, current.ID, current.UpdatedAt, record)
+	record, err = a.attachRelationsForExport(ctx, current.ID, current.UpdatedAt, record)
+	if err != nil {
+		return err
+	}
 	record = a.attachPhotoForExport(ctx, current.ID, record)
 	_, err = a.upsertLocalRecord(ctx, accountID, session, current, record)
 	if err != nil {
@@ -1598,7 +1600,11 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 					continue
 				}
 			}
-			record := a.attachRelationsForExport(ctx, rows[i].ID, rows[i].UpdatedAt, personToRecord(rows[i], remoteID))
+			record, err := a.attachRelationsForExport(ctx, rows[i].ID, rows[i].UpdatedAt, personToRecord(rows[i], remoteID))
+			if err != nil {
+				exportErrors = append(exportErrors, err)
+				continue
+			}
 			record = a.attachPhotoForExport(ctx, rows[i].ID, record)
 			_, upsertErr := a.upsertLocalRecord(ctx, accountID, session, &rows[i], record)
 			if upsertErr != nil {
@@ -1867,7 +1873,10 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 				return fmt.Errorf("deleting local person %s: %w", local.ID.String(), err)
 			}
 		} else {
-			record := a.attachRelationsForExport(ctx, local.ID, local.UpdatedAt, personToRecord(*local, remote.Record.ExternalID))
+			record, err := a.attachRelationsForExport(ctx, local.ID, local.UpdatedAt, personToRecord(*local, remote.Record.ExternalID))
+			if err != nil {
+				return err
+			}
 			record = a.attachPhotoForExport(ctx, local.ID, record)
 			_, upsertErr := a.upsertLocalRecord(ctx, accountID, session, local, record)
 			var apiErr *apiError
@@ -1967,9 +1976,12 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 	}
 
 	if local.UpdatedAt.After(remoteUpdatedAt) {
-		record := a.attachRelationsForExport(ctx, local.ID, local.UpdatedAt, personToRecord(*local, remote.Record.ExternalID))
+		record, err := a.attachRelationsForExport(ctx, local.ID, local.UpdatedAt, personToRecord(*local, remote.Record.ExternalID))
+		if err != nil {
+			return err
+		}
 		record = a.attachPhotoForExport(ctx, local.ID, record)
-		_, err := a.upsertLocalRecord(ctx, accountID, session, local, record)
+		_, err = a.upsertLocalRecord(ctx, accountID, session, local, record)
 		return err
 	}
 	return nil
