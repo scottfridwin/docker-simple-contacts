@@ -1355,6 +1355,35 @@ func TestScenario_NoOpRemoteMergeDoesNotLoop(t *testing.T) {
 	}
 }
 
+func TestRemoteMergeDoesNotOverwriteConcurrentLocalEdit(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Grace", "Hopper")
+	note := "local edit"
+	if _, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Notes: &note, NotesSet: true}); err != nil || validation.HasErrors() {
+		t.Fatalf("local edit: validation=%v err=%v", validation, err)
+	}
+	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
+		p.Biographies = []googleBiography{{Value: "remote edit"}}
+	})
+	remote, _ := sc.server.get(remoteID)
+	resolver, err := sc.adapter.groupResolverFor(sc.ctx, contactsync.AuthSession{AccessToken: "test-access-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	providerRecord := toProviderRecord(remote, resolver)
+	remoteModel, _ := remoteToLocal(providerRecord)
+	var pending []pendingRelationship
+	err = sc.adapter.reconcileExisting(sc.ctx, sc.account.ID, contactsync.AuthSession{AccessToken: "test-access-token"}, local, remoteModel, providerRecord, &pending)
+	var conflict *person.ConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("remote merge error = %v, want conflict", err)
+	}
+	after, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || after.Notes == nil || *after.Notes != note {
+		t.Fatalf("local note after conflict = %v, err=%v", after, err)
+	}
+}
+
 // TestScenario_PronounsSyncBothWays guards the pronouns sync feature: since
 // the People API has no native pronouns concept, pronouns round-trip through
 // a reserved userDefined entry (Pronouns) instead of a normal

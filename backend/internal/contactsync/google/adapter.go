@@ -1531,6 +1531,8 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 
 	if remoteUpdatedAt.After(local.UpdatedAt) {
 		update := fieldAwareUpdate(remote.Record.Fields, remoteModel)
+		update.ExpectedUpdatedAt = &local.UpdatedAt
+		update.ExpectedUpdatedAtSet = true
 		if fieldBool(remote.Record.Fields, "name_presentation_suffix_conflict") ||
 			fieldBool(remote.Record.Fields, "name_presentation_override_conflict") ||
 			fieldBool(remote.Record.Fields, "name_presentation_annotation_conflict") {
