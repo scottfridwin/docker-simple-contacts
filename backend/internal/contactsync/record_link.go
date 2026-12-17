@@ -19,6 +19,9 @@ var ErrLinkNotFound = errors.New("sync record link not found")
 // ErrBaselineConflict means the link or baseline changed since it was read.
 var ErrBaselineConflict = errors.New("sync record baseline changed")
 
+// ErrMembershipRevisionChanged means the contact changed during a membership export.
+var ErrMembershipRevisionChanged = errors.New("contact changed during membership export")
+
 // RecordLink maps one local Person to its remote record on one sync account,
 // so the same Person can be linked to multiple accounts (even multiple
 // accounts of the same provider) without colliding on a single shared field.
@@ -94,6 +97,103 @@ func (r *RecordLinkRepository) Delete(ctx context.Context, syncAccountID, person
 		return fmt.Errorf("deleting sync record link: %w", err)
 	}
 	return nil
+}
+
+// MarkMembershipPending records an export before it can modify Google.
+// The return value reports whether an earlier attempt is still outstanding.
+func (r *RecordLinkRepository) MarkMembershipPending(ctx context.Context, syncAccountID, personID uuid.UUID) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		INSERT INTO sync_pending_memberships (sync_account_id, person_id) VALUES ($1, $2)
+		ON CONFLICT DO NOTHING`, syncAccountID, personID)
+	if err != nil {
+		return false, fmt.Errorf("recording pending membership sync: %w", err)
+	}
+	existing := tag.RowsAffected() == 0
+	if existing {
+		tag, err := r.pool.Exec(ctx, `UPDATE sync_pending_memberships SET contact_synced=false WHERE sync_account_id=$1 AND person_id=$2`, syncAccountID, personID)
+		if err != nil {
+			return false, fmt.Errorf("preparing pending contact export: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return false, errors.New("pending membership sync disappeared")
+		}
+	}
+	return existing, nil
+}
+
+// MarkContactSynced records that the contact write succeeded before retrying memberships separately.
+func (r *RecordLinkRepository) MarkContactSynced(ctx context.Context, syncAccountID, personID uuid.UUID) error {
+	tag, err := r.pool.Exec(ctx, `UPDATE sync_pending_memberships SET contact_synced=true WHERE sync_account_id=$1 AND person_id=$2`, syncAccountID, personID)
+	if err != nil {
+		return fmt.Errorf("recording completed contact export: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return errors.New("pending membership sync disappeared")
+	}
+	return nil
+}
+
+// ClearMembershipPending clears an export only if the local contact has not changed since it was read.
+func (r *RecordLinkRepository) ClearMembershipPending(ctx context.Context, syncAccountID, personID uuid.UUID, revision time.Time) error {
+	tag, err := r.pool.Exec(ctx, `
+		DELETE FROM sync_pending_memberships m
+		USING persons p
+		WHERE m.sync_account_id=$1 AND m.person_id=$2 AND p.id=m.person_id AND p.updated_at=$3`,
+		syncAccountID, personID, revision)
+	if err != nil {
+		return fmt.Errorf("clearing pending membership sync: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrMembershipRevisionChanged
+	}
+	return nil
+}
+
+// RemoveMembershipPending removes a retry for a contact the account cannot access.
+func (r *RecordLinkRepository) RemoveMembershipPending(ctx context.Context, syncAccountID, personID uuid.UUID) error {
+	if _, err := r.pool.Exec(ctx, `DELETE FROM sync_pending_memberships WHERE sync_account_id=$1 AND person_id=$2`, syncAccountID, personID); err != nil {
+		return fmt.Errorf("removing pending membership sync: %w", err)
+	}
+	return nil
+}
+
+type PendingMembership struct {
+	PersonID      uuid.UUID
+	ContactSynced bool
+}
+
+// ListPendingMemberships returns contacts requiring another export to this account.
+func (r *RecordLinkRepository) ListPendingMemberships(ctx context.Context, syncAccountID uuid.UUID) ([]PendingMembership, error) {
+	rows, err := r.pool.Query(ctx, `SELECT person_id, contact_synced FROM sync_pending_memberships WHERE sync_account_id=$1 ORDER BY person_id`, syncAccountID)
+	if err != nil {
+		return nil, fmt.Errorf("listing pending membership syncs: %w", err)
+	}
+	defer rows.Close()
+	var pending []PendingMembership
+	for rows.Next() {
+		var item PendingMembership
+		if err := rows.Scan(&item.PersonID, &item.ContactSynced); err != nil {
+			return nil, fmt.Errorf("reading pending membership sync: %w", err)
+		}
+		pending = append(pending, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating pending membership syncs: %w", err)
+	}
+	return pending, nil
+}
+
+// PendingMemberships reports unsent shared labels and the viewer's own favorite.
+func (r *RecordLinkRepository) PendingMemberships(ctx context.Context, personID, viewerID uuid.UUID) (bool, bool, error) {
+	var labels, favorite bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM sync_pending_memberships WHERE person_id=$1),
+		       EXISTS (SELECT 1 FROM sync_pending_memberships m JOIN sync_accounts a ON a.id=m.sync_account_id
+		               WHERE m.person_id=$1 AND a.owner_id=$2)`, personID, viewerID).Scan(&labels, &favorite)
+	if err != nil {
+		return false, false, fmt.Errorf("checking pending membership sync: %w", err)
+	}
+	return labels, favorite, nil
 }
 
 // SetBaseline stores an object only if the remote mapping and revision are unchanged.

@@ -308,3 +308,16 @@ name and is logged. Canonical-name recovery from Google alone is impossible
 without the metadata. Existing local custom fields colliding with the reserved
 prefix are retained; Google export fails explicitly until they are removed.
 
+## Google membership retry
+
+Google contact and group-membership writes are separate operations. Before an
+export, `sync_pending_memberships` records the account and local contact. Once
+the contact write and link are confirmed, a failed membership write can be
+retried independently without overwriting newer Google contact edits. Pending
+local labels, and favorites belonging to the pending account's owner, are not
+replaced by stale pulls; a simultaneous Google edit to those same memberships
+loses to the pending local value. A newer local revision keeps the retry pending.
+Failures before the contact write is confirmed require normal job retry or
+reconciliation; they are not blindly retried by the periodic membership pass.
+Revoking a share removes that recipient's pending entries.
+

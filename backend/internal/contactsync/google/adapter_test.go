@@ -20,6 +20,30 @@ import (
 	"github.com/scottfridlund/contacts/backend/internal/person"
 )
 
+func TestModifyGroupMembersRejectsPartialSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"success", `{}`, false},
+		{"missing person", `{"notFoundResourceNames":["people/1"]}`, true},
+		{"last group", `{"canNotRemoveLastContactGroupResourceNames":["people/1"]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			adapter := &Adapter{cfg: Config{PeopleBaseURL: server.URL}, http: server.Client()}
+			err := adapter.modifyGroupMembers(context.Background(), "token", "contactGroups/test", []string{"people/1"}, nil)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("modifyGroupMembers error = %v, wantErr=%v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestExpiredSyncTokenError(t *testing.T) {
 	const expired = `{"error":{"code":400,"status":"FAILED_PRECONDITION","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"EXPIRED_SYNC_TOKEN","domain":"people.googleapis.com"}]}}`
 	for _, tc := range []struct {
@@ -823,7 +847,28 @@ func TestMergeRemoteRecordSkipsUnknownTombstone(t *testing.T) {
 // noopLinkStore is a no-op recordLinkStore fake for tests that exercise
 // mergeRemoteRecord's update path, which opportunistically self-heals the
 // remote-record link on every merge.
-type noopLinkStore struct{}
+type noopMembershipStore struct{}
+
+func (noopMembershipStore) MarkMembershipPending(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+	return false, nil
+}
+func (noopMembershipStore) ClearMembershipPending(context.Context, uuid.UUID, uuid.UUID, time.Time) error {
+	return nil
+}
+func (noopMembershipStore) MarkContactSynced(context.Context, uuid.UUID, uuid.UUID) error {
+	return nil
+}
+func (noopMembershipStore) RemoveMembershipPending(context.Context, uuid.UUID, uuid.UUID) error {
+	return nil
+}
+func (noopMembershipStore) ListPendingMemberships(context.Context, uuid.UUID) ([]contactsync.PendingMembership, error) {
+	return nil, nil
+}
+func (noopMembershipStore) PendingMemberships(context.Context, uuid.UUID, uuid.UUID) (bool, bool, error) {
+	return false, false, nil
+}
+
+type noopLinkStore struct{ noopMembershipStore }
 
 func (noopLinkStore) Get(context.Context, uuid.UUID, uuid.UUID) (*contactsync.RecordLink, error) {
 	return nil, errors.New("not found")
@@ -884,6 +929,7 @@ func TestMergeRemoteRecordDefersRelationshipReconciliation(t *testing.T) {
 // keyed by remote id, for tests that need GetByRemoteID to return a real
 // link.
 type fakeLinkStore struct {
+	noopMembershipStore
 	byRemoteID map[string]*contactsync.RecordLink
 }
 

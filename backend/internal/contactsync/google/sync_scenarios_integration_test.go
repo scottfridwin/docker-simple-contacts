@@ -1789,6 +1789,203 @@ func TestScenario_LabelsAndFavoriteSyncBothWays(t *testing.T) {
 	}
 }
 
+func TestScenario_MembershipFailureSurvivesPullAndRetries(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Ada", "Lovelace")
+	labels := []string{"Family"}
+	favorite := true
+	updated, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{
+		Labels: &labels, LabelsSet: true, IsFavorite: &favorite, IsFavoriteSet: true,
+	})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("update contact: validation=%v err=%v", validation, err)
+	}
+	sc.server.failNextMemberships(2)
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}); err == nil {
+		t.Fatal("membership failure was reported as success")
+	}
+	sc.adapter = &Adapter{
+		cfg: sc.adapter.cfg, http: sc.adapter.http, accounts: sc.accounts,
+		people: sc.people, links: sc.links, logger: sc.adapter.logger,
+	}
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("failed periodic retry was reported as success")
+	}
+	current, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || len(current.Labels) != 1 || current.Labels[0] != "Family" || !current.IsFavorite {
+		t.Fatalf("intervening pull overwrote local memberships: person=%+v err=%v", current, err)
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry memberships: %v", err)
+	}
+	groups := sc.server.groupsFor(remoteID)
+	if len(groups) != 2 || groups[0] != "Family" || groups[1] != "starred" {
+		t.Fatalf("remote memberships = %v", groups)
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("round-trip pull: %v", err)
+	}
+	current, err = sc.people.Get(sc.ctx, updated.ID)
+	if err != nil || len(current.Labels) != 1 || current.Labels[0] != "Family" || !current.IsFavorite {
+		t.Fatalf("round-trip memberships = %+v, err=%v", current, err)
+	}
+	pending, err := sc.links.ListPendingMemberships(sc.ctx, sc.account.ID)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending memberships after success = %v, err=%v", pending, err)
+	}
+}
+
+func TestScenario_CreatedContactMembershipRetryDoesNotDuplicate(t *testing.T) {
+	sc := newScenario(t)
+	local := sc.createLocal("Ada", "Lovelace")
+	labels := []string{"Family"}
+	if _, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Labels: &labels, LabelsSet: true}); err != nil || validation.HasErrors() {
+		t.Fatalf("update labels: validation=%v err=%v", validation, err)
+	}
+	sc.server.failNextMemberships(1)
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindCreated}); err == nil {
+		t.Fatal("membership failure was reported as success")
+	}
+	if len(sc.server.all()) != 1 {
+		t.Fatalf("expected one partially-created Google contact, got %d", len(sc.server.all()))
+	}
+	// Simulate a crash after Google created the contact but before its link was saved.
+	if err := sc.links.Delete(sc.ctx, sc.account.ID, local.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry partially-created contact: %v", err)
+	}
+	contacts := sc.server.all()
+	if len(contacts) != 1 {
+		t.Fatalf("retry created duplicate Google contacts: %d", len(contacts))
+	}
+	groups := sc.server.groupsFor(contacts[0].ResourceName)
+	if len(groups) != 1 || groups[0] != "Family" {
+		t.Fatalf("remote memberships = %v", groups)
+	}
+}
+
+func TestScenario_MembershipRetryPreservesRemoteEdits(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Ada", "Lovelace")
+	labels := []string{"Family"}
+	if _, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Labels: &labels, LabelsSet: true}); err != nil || validation.HasErrors() {
+		t.Fatalf("update labels: validation=%v err=%v", validation, err)
+	}
+	sc.server.failNextMemberships(1)
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}); err == nil {
+		t.Fatal("membership failure was reported as success")
+	}
+	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(remote *googlePerson) {
+		remote.Biographies = []googleBiography{{Value: "Edited in Google"}}
+	})
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry memberships and pull remote edit: %v", err)
+	}
+	remote, _ := sc.server.get(remoteID)
+	if len(remote.Biographies) != 1 || remote.Biographies[0].Value != "Edited in Google" {
+		t.Fatalf("retry overwrote remote edit: %+v", remote.Biographies)
+	}
+	current, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || current.Notes == nil || *current.Notes != "Edited in Google" || len(current.Labels) != 1 || current.Labels[0] != "Family" {
+		t.Fatalf("remote edit or label did not converge: person=%+v err=%v", current, err)
+	}
+}
+
+func TestScenario_PendingLabelsDoNotBlockRecipientFavorite(t *testing.T) {
+	owner := newScenario(t)
+	recipient := newScenario(t)
+	local, _ := owner.linked("Ada", "Lovelace")
+	var email string
+	if err := owner.pool.QueryRow(owner.ctx, `SELECT email FROM users WHERE id=$1`, recipient.account.OwnerID).Scan(&email); err != nil {
+		t.Fatal(err)
+	}
+	share, validation, err := owner.people.CreateShare(owner.ctx, local.ID, email)
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("share contact: validation=%v err=%v", validation, err)
+	}
+	if err := recipient.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("sync recipient: %v", err)
+	}
+	recipientLink, err := recipient.links.Get(recipient.ctx, recipient.account.ID, local.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels := []string{"Family"}
+	if _, validation, err := owner.people.Update(owner.ctx, local.ID, person.UpdateInput{Labels: &labels, LabelsSet: true}); err != nil || validation.HasErrors() {
+		t.Fatalf("update labels: validation=%v err=%v", validation, err)
+	}
+	owner.server.failNextMemberships(1)
+	if err := owner.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}); err == nil {
+		t.Fatal("membership failure was reported as success")
+	}
+	recipient.server.setStarred(recipientLink.RemoteID, true)
+	recipient.server.setUpdateTime(recipientLink.RemoteID, time.Now().Add(time.Hour))
+	if err := recipient.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("pull recipient favorite: %v", err)
+	}
+	recipientView, err := recipient.people.Get(recipient.ctx, local.ID)
+	if err != nil || !recipientView.IsFavorite || len(recipientView.Labels) != 1 || recipientView.Labels[0] != "Family" {
+		t.Fatalf("recipient favorite or pending label lost: person=%+v err=%v", recipientView, err)
+	}
+	ownerView, err := owner.people.Get(owner.ctx, local.ID)
+	if err != nil || ownerView.IsFavorite {
+		t.Fatalf("recipient favorite changed owner's favorite: person=%+v err=%v", ownerView, err)
+	}
+	if _, err := recipient.links.MarkMembershipPending(recipient.ctx, recipient.account.ID, local.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.people.DeleteShare(owner.ctx, local.ID, share.ID); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := recipient.links.ListPendingMemberships(recipient.ctx, recipient.account.ID)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("revoked recipient retained membership retry: pending=%v err=%v", pending, err)
+	}
+	pending, err = owner.links.ListPendingMemberships(owner.ctx, owner.account.ID)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("revocation removed owner's pending retry: pending=%v err=%v", pending, err)
+	}
+}
+
+func TestScenario_FailedContactWriteIsNotBlindlyRetried(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Ada", "Lovelace")
+	labels := []string{"Family"}
+	if _, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{Labels: &labels, LabelsSet: true}); err != nil || validation.HasErrors() {
+		t.Fatalf("update labels: validation=%v err=%v", validation, err)
+	}
+	sc.server.failNextUpdate(remoteID, 1)
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated}); err == nil {
+		t.Fatal("contact write failure was reported as success")
+	}
+	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(remote *googlePerson) {
+		remote.Biographies = []googleBiography{{Value: "Edited in Google"}}
+	})
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("unreconciled contact write was reported as success")
+	}
+	remote, _ := sc.server.get(remoteID)
+	if len(remote.Biographies) != 1 || remote.Biographies[0].Value != "Edited in Google" {
+		t.Fatalf("periodic retry overwrote Google edit: %+v", remote.Biographies)
+	}
+	current, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || current.Notes == nil || *current.Notes != "Edited in Google" || len(current.Labels) != 1 || current.Labels[0] != "Family" {
+		t.Fatalf("pull lost Google edit or pending label: person=%+v err=%v", current, err)
+	}
+	if err := sc.people.Delete(sc.ctx, local.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindDeleted}); err != nil {
+		t.Fatalf("sync deletion after failed write: %v", err)
+	}
+	pending, err := sc.links.ListPendingMemberships(sc.ctx, sc.account.ID)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("deleted contact retained membership retry: pending=%v err=%v", pending, err)
+	}
+}
+
 // --- Scenario 5: delete contact in Google ---
 
 func TestScenario_DeleteInGoogle(t *testing.T) {
@@ -2597,6 +2794,7 @@ func TestScenario_DeletedInGoogleButEditedLocally(t *testing.T) {
 // without a real Postgres, for a faster companion to the full scenario test
 // above.
 type memLinkStore struct {
+	noopMembershipStore
 	links map[string]*contactsync.RecordLink
 }
 

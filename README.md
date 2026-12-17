@@ -339,7 +339,11 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
   `starred` system group) maps to `is_favorite`, and vice versa - no other
   system group is ever imported as a label. Removing a label only removes
   the group membership; the underlying Google group itself is never
-  deleted.
+  deleted. If a Google membership write fails after the contact write, sync
+  retains a retry across restarts and protects local labels and the affected
+  viewer's favorite from stale pulls. The local membership wins if the same
+  membership is edited in Google while that retry is pending. Other Google
+  contact edits remain eligible for import.
 - Frontend sync panel: connect Google and review sync status from the main app UI
 - Public privacy policy: `GET /privacy`
 - Public homepage purpose page: `GET /` remains readable without authentication and
