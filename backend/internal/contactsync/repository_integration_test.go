@@ -364,6 +364,30 @@ func TestJobRepositoryListPendingRetriesFailedJobsWithBackoff(t *testing.T) {
 	}
 }
 
+func TestJobRepositoryDoesNotScheduleSupersededJobs(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+	owner := createSyncTestUser(t, ctx, pool, "superseded-job-owner")
+	ownerCtx := authn.WithUserID(ctx, owner)
+	personID := createSyncTestPerson(t, ctx, pool, owner)
+	jobs := NewJobRepository(pool)
+	job, err := jobs.Create(ownerCtx, &Job{PersonID: personID, Kind: ChangeKindUpdated, Status: JobStatusSuperseded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(ctx, "DELETE FROM sync_jobs WHERE id = $1", job.ID) })
+
+	pending, err := jobs.ListPending(ownerCtx, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range pending {
+		if entry.ID == job.ID {
+			t.Fatal("superseded job was scheduled")
+		}
+	}
+}
+
 func TestJobRepositoryDefersWithoutConsumingAttemptsAndKeepsDeliveries(t *testing.T) {
 	pool := newTestPool(t)
 	ctx := context.Background()

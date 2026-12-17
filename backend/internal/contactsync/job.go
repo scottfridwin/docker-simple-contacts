@@ -9,10 +9,11 @@ import (
 
 // JobStatus values track the lifecycle of a sync job.
 const (
-	JobStatusPending  = "pending"
-	JobStatusDeferred = "deferred"
-	JobStatusFailed   = "failed"
-	JobStatusDone     = "done"
+	JobStatusPending    = "pending"
+	JobStatusDeferred   = "deferred"
+	JobStatusFailed     = "failed"
+	JobStatusDone       = "done"
+	JobStatusSuperseded = "superseded"
 )
 
 // ErrSyncInProgress means an account is temporarily occupied by another sync.

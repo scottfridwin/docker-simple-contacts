@@ -423,6 +423,8 @@ The backend logs sync activity as structured JSON to stdout
   still attempted and the account reports an error so the full sync can be
   retried. Google ETag conflicts are reported rather than immediately
   overwriting a concurrent Google edit with the old payload.
+- Jobs marked `superseded` are retained as history after queue recovery and are
+  not retried; replacement jobs represent the remaining work.
 - `"msg":"reconciling due sync account"` — logged each time the periodic
   reconciliation loop decides an account's configured frequency has elapsed
   and triggers another sync; if you never see this after the initial connect,

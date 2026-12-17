@@ -98,6 +98,7 @@ func (r *JobRepository) ListByOwner(ctx context.Context, limit int) ([]Job, erro
 
 // ListPending returns pending jobs, deferred jobs after a short delay, and
 // failed jobs whose retry backoff has elapsed and attempts are not exhausted.
+// Superseded jobs are retained for audit but are not scheduled.
 // Without this, a single transient failure (a network blip, a brief Google
 // API error) would permanently strand that job in "failed" with no retry.
 func (r *JobRepository) ListPending(ctx context.Context, limit int) ([]Job, error) {
