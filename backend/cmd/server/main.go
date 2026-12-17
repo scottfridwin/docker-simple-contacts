@@ -114,10 +114,11 @@ func run() error {
 	var googleAdapter contactsync.Adapter
 	if cfg.GoogleClientID != "" && cfg.GoogleClientSecret != "" && cfg.GoogleRedirectURL != "" {
 		adapter, err := googlesync.NewAdapter(ctx, googlesync.Config{
-			ClientID:     cfg.GoogleClientID,
-			ClientSecret: cfg.GoogleClientSecret,
-			RedirectURL:  cfg.GoogleRedirectURL,
-			DryRun:       cfg.GoogleSyncDryRun,
+			ClientID:         cfg.GoogleClientID,
+			ClientSecret:     cfg.GoogleClientSecret,
+			RedirectURL:      cfg.GoogleRedirectURL,
+			DryRun:           cfg.GoogleSyncDryRun,
+			PhotoSyncEnabled: cfg.GooglePhotoSyncEnabled,
 		}, syncAccountRepo, svc, syncLinkRepo, nil, logger)
 		if err != nil {
 			return fmt.Errorf("configuring google sync adapter: %w", err)
@@ -126,7 +127,7 @@ func run() error {
 		registry.Register(adapter)
 		processor = contactsync.NewDispatchProcessor(registry)
 		googleAdapter = adapter
-		logger.Info("google sync adapter configured", "dry_run", cfg.GoogleSyncDryRun)
+		logger.Info("google sync adapter configured", "dry_run", cfg.GoogleSyncDryRun, "photo_sync_enabled", cfg.GooglePhotoSyncEnabled)
 	}
 	runner := contactsync.NewRunner(syncAccountRepo, syncJobRepo, processor, logger)
 

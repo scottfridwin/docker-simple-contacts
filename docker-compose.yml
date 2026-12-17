@@ -67,6 +67,7 @@ services:
       AUTHENTIK_REDIRECT_URL: ${AUTHENTIK_REDIRECT_URL:-}
       SESSION_SECRET_FILE: /run/secrets/session_secret
       AUTH_DISABLED: ${AUTH_DISABLED:-false}
+      GOOGLE_PHOTO_SYNC_ENABLED: ${GOOGLE_PHOTO_SYNC_ENABLED:-false}
     ports:
       - "${APP_PUBLISH_PORT:-8080}:8080"
     tmpfs:

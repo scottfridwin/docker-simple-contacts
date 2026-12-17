@@ -42,13 +42,14 @@ const (
 
 // Config controls OAuth and API endpoints for Google sync.
 type Config struct {
-	ClientID      string
-	ClientSecret  string
-	RedirectURL   string
-	AuthURL       string
-	TokenURL      string
-	PeopleBaseURL string
-	Scopes        []string
+	ClientID         string
+	ClientSecret     string
+	RedirectURL      string
+	AuthURL          string
+	TokenURL         string
+	PeopleBaseURL    string
+	Scopes           []string
+	PhotoSyncEnabled bool
 	// DryRun, when true, suppresses every write to Google (createContact,
 	// updateContact, deleteContact, contactGroups create/modify) - reads
 	// (listing/pulling contacts and groups) are unaffected, so the import
@@ -810,6 +811,9 @@ func (a *Adapter) attachRelationsForExport(ctx context.Context, personID uuid.UU
 }
 
 func (a *Adapter) attachPhotoForExport(ctx context.Context, personID uuid.UUID, record contactsync.Record) contactsync.Record {
+	if !a.cfg.PhotoSyncEnabled {
+		return record
+	}
 	store, ok := a.people.(photoPersonService)
 	if !ok {
 		return record
@@ -852,6 +856,9 @@ func derefTime(v *time.Time) time.Time {
 }
 
 func (a *Adapter) reconcileRemotePhoto(ctx context.Context, session contactsync.AuthSession, personID uuid.UUID, remote contactsync.ProviderRecord) error {
+	if !a.cfg.PhotoSyncEnabled {
+		return nil
+	}
 	field, ok := remote.Record.Fields["photo"]
 	if !ok || !field.IsSet {
 		return nil
@@ -922,6 +929,9 @@ func (a *Adapter) reconcileRemotePhoto(ctx context.Context, session contactsync.
 }
 
 func (a *Adapter) reconcilePhotoPayload(ctx context.Context, session contactsync.AuthSession, externalID string, record contactsync.Record) error {
+	if !a.cfg.PhotoSyncEnabled {
+		return nil
+	}
 	field, ok := record.Fields["photo"]
 	if !ok || !field.IsSet {
 		return nil

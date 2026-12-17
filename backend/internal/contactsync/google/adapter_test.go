@@ -225,7 +225,7 @@ func TestReconcilePhotoPayloadUpdateAndDelete(t *testing.T) {
 	}))
 	defer server.Close()
 
-	adapter := &Adapter{cfg: Config{PeopleBaseURL: server.URL}, http: http.DefaultClient, logger: slog.Default()}
+	adapter := &Adapter{cfg: Config{PeopleBaseURL: server.URL, PhotoSyncEnabled: true}, http: http.DefaultClient, logger: slog.Default()}
 	session := contactsync.AuthSession{AccessToken: "token"}
 	err := adapter.reconcilePhotoPayload(context.Background(), session, "people/1", contactsync.Record{
 		Fields: map[string]contactsync.FieldState{
@@ -245,6 +245,35 @@ func TestReconcilePhotoPayloadUpdateAndDelete(t *testing.T) {
 	}
 	if updateCalls != 1 || deleteCalls != 1 {
 		t.Fatalf("update/delete calls = %d/%d, want 1/1", updateCalls, deleteCalls)
+	}
+}
+
+func TestPhotoSyncDisabledSkipsImportAndExport(t *testing.T) {
+	adapter := &Adapter{}
+	record := contactsync.Record{Fields: map[string]contactsync.FieldState{
+		"first_name": {IsSet: true, Value: "Ada"},
+		"photo":      {IsSet: true, Value: &contactsync.Photo{Data: []byte("photo")}},
+	}}
+	for _, photo := range []any{"https://example.invalid/photo", nil} {
+		remote := contactsync.ProviderRecord{Record: contactsync.Record{Fields: map[string]contactsync.FieldState{
+			"photo": {IsSet: true, Value: photo},
+		}}}
+		if err := adapter.reconcileRemotePhoto(context.Background(), contactsync.AuthSession{}, uuid.New(), remote); err != nil {
+			t.Fatalf("disabled photo import: %v", err)
+		}
+	}
+	for _, photo := range []any{&contactsync.Photo{Data: []byte("photo")}, nil} {
+		record.Fields["photo"] = contactsync.FieldState{IsSet: true, Value: photo}
+		if err := adapter.reconcilePhotoPayload(context.Background(), contactsync.AuthSession{}, "people/1", record); err != nil {
+			t.Fatalf("disabled photo export: %v", err)
+		}
+	}
+	withoutPhoto := contactsync.Record{Fields: map[string]contactsync.FieldState{
+		"first_name": {IsSet: true, Value: "Ada"},
+	}}
+	result := adapter.attachPhotoForExport(context.Background(), uuid.New(), withoutPhoto)
+	if _, ok := result.Fields["photo"]; ok || result.Fields["first_name"].Value != "Ada" {
+		t.Fatalf("disabled photo attachment changed record: %+v", result)
 	}
 }
 
