@@ -603,6 +603,32 @@ func TestScenario_GooglePhotoImportAndDelete(t *testing.T) {
 	}
 }
 
+func TestScenario_GooglePhotoImportRecordsOriginAccount(t *testing.T) {
+	sc := newScenario(t)
+	sc.adapter.cfg.PhotoSyncEnabled = true
+	local, remoteID := sc.linked("Dorothy", "Johnson")
+	sc.people = person.NewService(person.NewRepository(sc.pool), contactsync.NewService(contactsync.NewJobRepository(sc.pool)))
+	sc.adapter.people = sc.people
+	photo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("remote photo"))
+	}))
+	defer photo.Close()
+	sc.server.mutate(remoteID, time.Now().Add(time.Hour), func(p *googlePerson) {
+		p.Photos = []googlePhoto{{URL: photo.URL}}
+	})
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatal(err)
+	}
+	var total, withOrigin int
+	err := sc.pool.QueryRow(sc.ctx, `
+		SELECT count(*), count(*) FILTER (WHERE origin_account_id = $2)
+		FROM sync_jobs WHERE person_id = $1`, local.ID, sc.account.ID).Scan(&total, &withOrigin)
+	if err != nil || total != 1 || withOrigin != 1 {
+		t.Fatalf("photo sync jobs = %d, tagged = %d, err = %v; want one origin-tagged job", total, withOrigin, err)
+	}
+}
+
 func TestScenario_DisabledPhotoSyncPreservesPhotosAndSyncsContacts(t *testing.T) {
 	sc := newScenario(t)
 	local, remoteID := sc.linked("Dorothy", "Johnson")
@@ -1040,6 +1066,62 @@ func TestFullPullRetriesExportAfterFailure(t *testing.T) {
 	}
 	if _, err := sc.links.Get(sc.ctx, sc.account.ID, local.ID); err != nil {
 		t.Fatalf("local contact was not exported on retry: %v", err)
+	}
+}
+
+func TestExportReportsIndividualFailureAndContinues(t *testing.T) {
+	sc := newScenario(t)
+	_, remoteID := sc.linked("Grace", "Hopper")
+	other := sc.createLocal("Ada", "Lovelace")
+	sc.server.failNextUpdate(remoteID, 1)
+	session := contactsync.AuthSession{AccessToken: "test-access-token"}
+
+	if err := sc.adapter.exportLocal(sc.ctx, &sc.account, session); err == nil {
+		t.Fatal("expected an individual export failure to be reported")
+	}
+	if _, err := sc.links.Get(sc.ctx, sc.account.ID, other.ID); err != nil {
+		t.Fatalf("other contact was not exported: %v", err)
+	}
+	if err := sc.adapter.exportLocal(sc.ctx, &sc.account, session); err != nil {
+		t.Fatalf("retry export: %v", err)
+	}
+}
+
+func TestFullSyncRetriesIndividualExportFailure(t *testing.T) {
+	sc := newScenario(t)
+	first := sc.createLocal("Ada", "Lovelace")
+	second := sc.createLocal("Grace", "Hopper")
+	failed := false
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/people:createContact" && !failed {
+			failed = true
+			http.Error(w, "temporary failure", http.StatusServiceUnavailable)
+			return
+		}
+		sc.server.handle(w, r)
+	}))
+	defer proxy.Close()
+	sc.adapter.cfg.PeopleBaseURL = proxy.URL
+
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("expected full sync to report an export failure")
+	}
+	if sc.account.Status != "error" || sc.account.SyncCursor != "" {
+		t.Fatalf("failed sync state = %q, cursor %q", sc.account.Status, sc.account.SyncCursor)
+	}
+	if len(sc.server.all()) != 1 {
+		t.Fatalf("expected the other contact to be exported, got %d", len(sc.server.all()))
+	}
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry full sync: %v", err)
+	}
+	if sc.account.Status != "connected" || len(sc.server.all()) != 2 {
+		t.Fatalf("retry state = %q, remote contacts = %d", sc.account.Status, len(sc.server.all()))
+	}
+	for _, p := range []*person.Person{first, second} {
+		if _, err := sc.links.Get(sc.ctx, sc.account.ID, p.ID); err != nil {
+			t.Fatalf("contact %s has no link after retry: %v", p.ID, err)
+		}
 	}
 }
 

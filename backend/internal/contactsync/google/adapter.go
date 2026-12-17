@@ -430,15 +430,6 @@ func (a *Adapter) UpsertRecord(ctx context.Context, session contactsync.AuthSess
 	}
 	values.Set("updatePersonFields", updateFields)
 	updated, err := a.updateContact(ctx, session.AccessToken, record, current, values)
-	if isETagConflict(err) {
-		// The contact changed on Google's side between our read of its etag
-		// above and this update - re-read the now-current etag and retry
-		// once instead of failing the whole sync run.
-		if refetched, refetchErr := a.getContact(ctx, session.AccessToken, record.ExternalID); refetchErr == nil {
-			current = refetched
-			updated, err = a.updateContact(ctx, session.AccessToken, record, current, values)
-		}
-	}
 	if err != nil {
 		return contactsync.ProviderRecord{}, err
 	}
@@ -1271,6 +1262,7 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 	page := 1
 	exported := 0
 	var deletedShared []uuid.UUID
+	var exportErrors []error
 	for {
 		// See the matching comment in pullRemote: a large export can run
 		// long enough for the access token to expire mid-run, so refresh
@@ -1313,11 +1305,8 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 						continue
 					}
 				}
-				// One contact failing to push (a transient error outliving
-				// a.do's own retries, etc.) must not abort exporting every
-				// other contact in this account - see the matching comment
-				// in pullRemote.
-				a.logger.Error("failed to export local contact, skipping", "account_id", accountID, "person_id", rows[i].ID, "error", upsertErr)
+				a.logger.Error("failed to export local contact", "account_id", accountID, "person_id", rows[i].ID, "error", upsertErr)
+				exportErrors = append(exportErrors, fmt.Errorf("exporting person %s: %w", rows[i].ID, upsertErr))
 				continue
 			}
 			a.linkRecord(ctx, accountID, rows[i].ID, providerRecord.Record.ExternalID)
@@ -1335,7 +1324,7 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 		}
 	}
 	a.logger.Info("google sync exported local contacts", "account_id", accountID, "count", exported)
-	return nil
+	return errors.Join(exportErrors...)
 }
 
 func (a *Adapter) remoteContactDeleted(ctx context.Context, session contactsync.AuthSession, remoteID string) (bool, error) {
@@ -1443,7 +1432,7 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 		}
 		a.logger.Info("google sync mergeRemoteRecord: created new local person (no tag, no unlinked name match)", "account_id", accountID, "external_id", remote.Record.ExternalID, "person_id", created.ID)
 		*pending = append(*pending, pendingRelationship{PersonID: created.ID, Fields: remote.Record.Fields})
-		if err := a.reconcileRemotePhoto(ctx, session, created.ID, remote); err != nil {
+		if err := a.reconcileRemotePhoto(contactsync.WithSyncOrigin(ctx, accountID), session, created.ID, remote); err != nil {
 			a.logger.Warn("failed to store google photo for newly created person", "person_id", created.ID, "error", err)
 		}
 		if err := a.tagImportedContact(ctx, session, remote.Record.ExternalID, created.ID); err != nil {
@@ -1473,7 +1462,7 @@ func (a *Adapter) mergeRemoteRecord(ctx context.Context, accountID uuid.UUID, se
 		}
 		a.logger.Info("google sync mergeRemoteRecord: tagged local_id not found locally, recreated", "account_id", accountID, "external_id", remote.Record.ExternalID, "missing_local_id", localID.String(), "person_id", created.ID)
 		*pending = append(*pending, pendingRelationship{PersonID: created.ID, Fields: remote.Record.Fields})
-		if err := a.reconcileRemotePhoto(ctx, session, created.ID, remote); err != nil {
+		if err := a.reconcileRemotePhoto(contactsync.WithSyncOrigin(ctx, accountID), session, created.ID, remote); err != nil {
 			a.logger.Warn("failed to store google photo for recreated person", "person_id", created.ID, "error", err)
 		}
 		if err := a.tagImportedContact(ctx, session, remote.Record.ExternalID, created.ID); err != nil {
@@ -1597,7 +1586,7 @@ func (a *Adapter) reconcileExisting(ctx context.Context, accountID uuid.UUID, se
 				return fmt.Errorf("acknowledging google name edit for person %s: %w", local.ID, err)
 			}
 		}
-		if err := a.reconcileRemotePhoto(ctx, session, local.ID, remote); err != nil {
+		if err := a.reconcileRemotePhoto(contactsync.WithSyncOrigin(ctx, accountID), session, local.ID, remote); err != nil {
 			a.logger.Warn("failed to store google photo for existing person", "person_id", local.ID, "error", err)
 		}
 		*pending = append(*pending, pendingRelationship{PersonID: local.ID, Fields: remote.Record.Fields})
@@ -1750,7 +1739,9 @@ func (a *Adapter) markAccountFailed(ctx context.Context, account *contactsync.Ac
 		account.Status = "connected"
 	}
 	a.logger.Error("google sync failed", "account_id", account.ID, "provider_account_id", account.ProviderAccountID, "status", account.Status, "error", syncErr)
-	_, _ = a.accounts.UpdateSyncState(ctx, account)
+	if _, err := a.accounts.UpdateSyncState(ctx, account); err != nil {
+		return errors.Join(syncErr, fmt.Errorf("persisting failed sync state: %w", err))
+	}
 	return syncErr
 }
 
@@ -2955,15 +2946,6 @@ func quotaWindowResetWait(body []byte) (time.Duration, bool) {
 		return wait, true
 	}
 	return 0, false
-}
-
-// isETagConflict reports whether err is Google's "person.etag is different
-// than the current person.etag" FAILED_PRECONDITION response, which happens
-// when the contact changed remotely between our read of its etag and our
-// update using it - retryable by re-reading the etag and trying once more.
-func isETagConflict(err error) bool {
-	var apiErr *apiError
-	return errors.As(err, &apiErr) && apiErr.Status == http.StatusBadRequest && strings.Contains(apiErr.Body, "FAILED_PRECONDITION")
 }
 
 // groupResolverFor returns the cached groupResolver for session's Google

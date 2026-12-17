@@ -962,6 +962,22 @@ func (f *fakeAccountStore) UpdateSyncState(_ context.Context, a *contactsync.Acc
 	return a, nil
 }
 
+type failingAccountStore struct{ err error }
+
+func (f *failingAccountStore) UpdateSyncState(context.Context, *contactsync.Account) (*contactsync.Account, error) {
+	return nil, f.err
+}
+
+func TestMarkAccountFailedReportsStatePersistenceError(t *testing.T) {
+	syncErr := errors.New("sync failed")
+	storeErr := errors.New("database unavailable")
+	adapter := &Adapter{accounts: &failingAccountStore{err: storeErr}, logger: slog.Default()}
+	err := adapter.markAccountFailed(context.Background(), &contactsync.Account{ID: uuid.New()}, syncErr)
+	if !errors.Is(err, syncErr) || !errors.Is(err, storeErr) {
+		t.Fatalf("error = %v, want both sync and state persistence errors", err)
+	}
+}
+
 // TestSyncJobScopedCallReturnsRetryableErrorWhenAlreadySyncing guards
 // against a job's edit being silently dropped: unlike a plain periodic/full
 // sync (job.PersonID == uuid.Nil), a job-scoped call that finds another sync
@@ -1642,12 +1658,7 @@ func TestRetryDelayPrefersRetryAfterOverQuotaWindow(t *testing.T) {
 	}
 }
 
-// TestUpsertRecordRetriesOnceOnETagConflict guards the "Request person.etag
-// is different than the current person.etag" FAILED_PRECONDITION error: it
-// means the contact changed on Google's side between our read and our
-// update, and must be retried once with a freshly-read etag instead of
-// failing the whole sync run.
-func TestUpsertRecordRetriesOnceOnETagConflict(t *testing.T) {
+func TestUpsertRecordDoesNotOverwriteAfterETagConflict(t *testing.T) {
 	getCalls, patchCalls := 0, 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/contactGroups") {
@@ -1669,13 +1680,8 @@ func TestUpsertRecordRetriesOnceOnETagConflict(t *testing.T) {
 			})
 		case http.MethodPatch:
 			patchCalls++
-			if patchCalls == 1 {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(`{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"Request person.etag is different than the current person.etag. Clear local cache and get the latest person."}}`))
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(googlePerson{ResourceName: "people/1", ETag: "etag-final"})
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"Request person.etag is different than the current person.etag. Clear local cache and get the latest person."}}`))
 		default:
 			t.Fatalf("unexpected method %s", r.Method)
 		}
@@ -1688,18 +1694,14 @@ func TestUpsertRecordRetriesOnceOnETagConflict(t *testing.T) {
 		"first_name": {IsSet: true, Value: "Ada"},
 	}}
 
-	out, err := adapter.UpsertRecord(context.Background(), session, record)
-	if err != nil {
-		t.Fatalf("UpsertRecord: %v", err)
+	if _, err := adapter.UpsertRecord(context.Background(), session, record); err == nil {
+		t.Fatal("expected the ETag conflict to be surfaced")
 	}
-	if out.Record.ExternalID != "people/1" {
-		t.Fatalf("out = %+v", out)
+	if getCalls != 1 {
+		t.Fatalf("getCalls = %d, want 1", getCalls)
 	}
-	if getCalls != 2 {
-		t.Fatalf("getCalls = %d, want 2 (initial read + re-read after conflict)", getCalls)
-	}
-	if patchCalls != 2 {
-		t.Fatalf("patchCalls = %d, want 2 (failed attempt + retry)", patchCalls)
+	if patchCalls != 1 {
+		t.Fatalf("patchCalls = %d, want 1 (no stale retry)", patchCalls)
 	}
 }
 

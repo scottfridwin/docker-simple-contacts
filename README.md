@@ -419,6 +419,10 @@ The backend logs sync activity as structured JSON to stdout
   configured sync frequency; accounts requiring reconnection are not. Transient
   OAuth token-refresh failures are retried, while revoked credentials require
   reconnecting the Google account.
+- If an initial export fails for an individual contact, other contacts are
+  still attempted and the account reports an error so the full sync can be
+  retried. Google ETag conflicts are reported rather than immediately
+  overwriting a concurrent Google edit with the old payload.
 - `"msg":"reconciling due sync account"` — logged each time the periodic
   reconciliation loop decides an account's configured frequency has elapsed
   and triggers another sync; if you never see this after the initial connect,
