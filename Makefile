@@ -46,7 +46,7 @@ backend-cover: ## Run backend tests with coverage gate
 
 .PHONY: backend-integration
 backend-integration: ## Run backend integration tests (needs TEST_DATABASE_URL)
-	cd backend && go test -tags=integration ./...
+	cd backend && go test -p 1 -tags=integration ./...
 
 .PHONY: backend-lint
 backend-lint: ## Lint the backend

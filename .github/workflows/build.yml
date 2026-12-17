@@ -159,7 +159,7 @@ jobs:
 
       - name: Integration tests
         working-directory: backend
-        run: go test -tags=integration ./...
+        run: go test -p 1 -tags=integration ./...
 
   # ----------------------------------------------------------
   # E2E: Playwright against the full stack built from source
