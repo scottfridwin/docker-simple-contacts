@@ -88,6 +88,7 @@ type recordLinkStore interface {
 	ListPullFailures(ctx context.Context, accountID uuid.UUID, limit int) ([]contactsync.PullFailure, error)
 	CountPullFailures(ctx context.Context, accountID uuid.UUID) (int, error)
 	HasPullFailure(ctx context.Context, accountID uuid.UUID, remoteID string) (bool, error)
+	HasUnlinkedPullFailures(ctx context.Context, accountID uuid.UUID) (bool, error)
 }
 
 type personService interface {
@@ -699,6 +700,14 @@ func (a *Adapter) Sync(ctx context.Context, account contactsync.Account, job con
 		if err := a.syncLocalJob(ctx, account.ID, session, job); err != nil {
 			return a.markAccountFailed(ctx, &account, err)
 		}
+		pending, err := a.links.CountPullFailures(ctx, account.ID)
+		if err != nil {
+			return a.markAccountFailed(ctx, &account, err)
+		}
+		if pending > 0 {
+			a.logger.Warn("google job delivered; pending imports will retry during periodic sync", "account_id", account.ID, "pending_imports", pending)
+			return nil
+		}
 	}
 	var retryErr error
 	if job.PersonID == uuid.Nil && !a.cfg.DryRun {
@@ -719,14 +728,26 @@ func (a *Adapter) Sync(ctx context.Context, account contactsync.Account, job con
 	if err != nil {
 		return a.markAccountFailed(ctx, &account, err)
 	}
+	unlinkedFailures := false
+	if pullFailures > 0 {
+		unlinkedFailures, err = a.links.HasUnlinkedPullFailures(ctx, account.ID)
+		if err != nil {
+			return a.markAccountFailed(ctx, &account, err)
+		}
+	}
 	if fullPull {
 		session, err = sessionFromAccount(account)
 		if err != nil {
 			return a.markAccountFailed(ctx, &account, &reauthRequiredError{err})
 		}
-		if err := a.exportLocal(ctx, &account, session, pullFailures > 0); err != nil {
+		if err := a.exportLocal(ctx, &account, session, pullFailures > 0, unlinkedFailures); err != nil {
 			account.SyncCursor = ""
 			return a.markAccountFailed(ctx, &account, err)
+		}
+		if unlinkedFailures {
+			state := decodeContactSyncCursor(account.SyncCursor)
+			state.FullPull = true
+			account.SyncCursor = state.encode()
 		}
 	}
 	if retryErr != nil {
@@ -1187,6 +1208,14 @@ func (a *Adapter) syncLocalJob(ctx context.Context, accountID uuid.UUID, session
 		if pending || (needsTag && !a.cfg.DryRun) {
 			return fmt.Errorf("%w: google contact %s is awaiting import", ErrSyncInProgress, remoteID)
 		}
+	} else {
+		pending, err := a.links.HasUnlinkedPullFailures(ctx, accountID)
+		if err != nil {
+			return err
+		}
+		if pending {
+			return fmt.Errorf("%w: unlinked google contacts are awaiting import", ErrSyncInProgress)
+		}
 	}
 	current, err := a.people.Get(ctx, job.PersonID)
 	if err != nil {
@@ -1553,7 +1582,7 @@ func (a *Adapter) missingRemoteTombstone(ctx context.Context, accountID uuid.UUI
 	}}, nil
 }
 
-func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account, session contactsync.AuthSession, skipFailedPulls bool) error {
+func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account, session contactsync.AuthSession, skipFailedPulls, skipUnlinked bool) error {
 	accountID := account.ID
 	page := 1
 	exported := 0
@@ -1577,6 +1606,9 @@ func (a *Adapter) exportLocal(ctx context.Context, account *contactsync.Account,
 			remoteID, linkErr := a.remoteIDFor(ctx, accountID, rows[i].ID)
 			if linkErr != nil {
 				exportErrors = append(exportErrors, linkErr)
+				continue
+			}
+			if skipUnlinked && remoteID == "" {
 				continue
 			}
 			if skipFailedPulls && remoteID != "" {

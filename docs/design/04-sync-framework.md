@@ -329,7 +329,16 @@ failed tag or retry-queue write does not create another person. Failed imports
 are recorded before advancing the page cursor. Each account retries up to 100
 oldest-attempted failures per pull, reports an error while any remain, and
 defers exports for affected linked contacts. Disconnecting an account removes
-its pending imports.
+its pending imports. While any failed import remains unlinked, unlinked local
+contacts are also deferred because they could match that import. A full-pull
+cursor retains the need to export them after recovery; already-linked unrelated
+contacts can continue syncing. After such a job is delivered, outstanding
+imports are left for the periodic pull rather than causing the delivered job
+to fail and retry.
+
+Relationship reconciliation is still a best-effort second pass: errors or an
+interrupted pull can leave relationships unapplied. The import retry queue does
+not yet persist that separate work.
 
 If a failed import later returns 404, Google no longer provides a deletion
 timestamp. For an owned contact, an unchanged local copy is treated as deleted;

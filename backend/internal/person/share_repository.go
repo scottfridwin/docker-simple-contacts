@@ -156,6 +156,11 @@ func (r *Repository) DeleteShare(ctx context.Context, personID, shareID uuid.UUI
 			DELETE FROM sync_record_links l
 			USING sync_accounts a, removed_share s
 			WHERE l.person_id = $2 AND l.sync_account_id = a.id AND a.owner_id = s.shared_with_user_id
+			RETURNING l.sync_account_id, l.remote_id
+		), removed_imports AS (
+			DELETE FROM sync_pull_failures f
+			USING removed_links l
+			WHERE f.sync_account_id = l.sync_account_id AND f.remote_id = l.remote_id
 		), removed_pending AS (
 			DELETE FROM sync_pending_memberships m
 			USING sync_accounts a, removed_share s
@@ -197,6 +202,11 @@ func (r *Repository) DeleteShareByRecipient(ctx context.Context, personID uuid.U
 			USING sync_accounts a
 			WHERE l.person_id = $1 AND l.sync_account_id = a.id AND a.owner_id = $2
 			  AND EXISTS (SELECT 1 FROM person_shares WHERE person_id = $1 AND shared_with_user_id = $2)
+			RETURNING l.sync_account_id, l.remote_id
+		), removed_imports AS (
+			DELETE FROM sync_pull_failures f
+			USING removed_links l
+			WHERE f.sync_account_id = l.sync_account_id AND f.remote_id = l.remote_id
 		), removed_pending AS (
 			DELETE FROM sync_pending_memberships m
 			USING sync_accounts a

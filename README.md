@@ -349,7 +349,11 @@ shares via `GET/POST /persons/{id}/shares`, `DELETE
   imports remain unresolved. If Google no longer has a failed owned contact,
   an unchanged local copy is deleted; a local edit made after the failure is
   preserved and re-created in Google. For a shared contact, deletion in the
-  recipient's Google account removes that recipient's share.
+  recipient's Google account removes that recipient's share. While a failed
+  import has not yet been linked, new exports to that account wait so they
+  cannot create a duplicate; they resume when the import is resolved.
+  Relationship reconciliation remains best-effort and is not included in
+  these durable import retries.
 - Frontend sync panel: connect Google and review sync status from the main app UI
 - Public privacy policy: `GET /privacy`
 - Public homepage purpose page: `GET /` remains readable without authentication and

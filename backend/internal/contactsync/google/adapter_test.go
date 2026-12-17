@@ -870,6 +870,9 @@ func (noopMembershipStore) CountPullFailures(context.Context, uuid.UUID) (int, e
 func (noopMembershipStore) HasPullFailure(context.Context, uuid.UUID, string) (bool, error) {
 	return false, nil
 }
+func (noopMembershipStore) HasUnlinkedPullFailures(context.Context, uuid.UUID) (bool, error) {
+	return false, nil
+}
 func (noopMembershipStore) MarkMembershipPending(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
 	return false, nil
 }

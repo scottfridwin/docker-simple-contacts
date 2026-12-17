@@ -1086,13 +1086,13 @@ func TestExportReportsIndividualFailureAndContinues(t *testing.T) {
 	sc.server.failNextUpdate(remoteID, 1)
 	session := contactsync.AuthSession{AccessToken: "test-access-token"}
 
-	if err := sc.adapter.exportLocal(sc.ctx, &sc.account, session, false); err == nil {
+	if err := sc.adapter.exportLocal(sc.ctx, &sc.account, session, false, false); err == nil {
 		t.Fatal("expected an individual export failure to be reported")
 	}
 	if _, err := sc.links.Get(sc.ctx, sc.account.ID, other.ID); err != nil {
 		t.Fatalf("other contact was not exported: %v", err)
 	}
-	if err := sc.adapter.exportLocal(sc.ctx, &sc.account, session, false); err != nil {
+	if err := sc.adapter.exportLocal(sc.ctx, &sc.account, session, false, false); err != nil {
 		t.Fatalf("retry export: %v", err)
 	}
 }
@@ -1994,6 +1994,53 @@ func TestScenario_PendingLabelsDoNotBlockRecipientFavorite(t *testing.T) {
 	}
 }
 
+func TestScenario_RevokingShareRemovesRecipientImportRetry(t *testing.T) {
+	for _, recipientLeaves := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recipient_leaves_%t", recipientLeaves), func(t *testing.T) {
+			owner := newScenario(t)
+			recipient := newScenario(t)
+			local, ownerRemote := owner.linked("Ada", "Lovelace")
+			var email string
+			if err := owner.pool.QueryRow(owner.ctx, `SELECT email FROM users WHERE id=$1`, recipient.account.OwnerID).Scan(&email); err != nil {
+				t.Fatal(err)
+			}
+			share, validation, err := owner.people.CreateShare(owner.ctx, local.ID, email)
+			if err != nil || validation.HasErrors() {
+				t.Fatalf("share: validation=%v err=%v", validation, err)
+			}
+			if err := recipient.sync(contactsync.Job{}); err != nil {
+				t.Fatal(err)
+			}
+			link, err := recipient.links.Get(recipient.ctx, recipient.account.ID, local.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := recipient.links.SavePullFailure(recipient.ctx, recipient.account.ID, link.RemoteID, false, "pending"); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.links.SavePullFailure(owner.ctx, owner.account.ID, ownerRemote, false, "pending"); err != nil {
+				t.Fatal(err)
+			}
+			if recipientLeaves {
+				err = recipient.people.LeaveShare(recipient.ctx, local.ID)
+			} else {
+				err = owner.people.DeleteShare(owner.ctx, local.ID, share.ID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			recipientCount, err := recipient.links.CountPullFailures(recipient.ctx, recipient.account.ID)
+			if err != nil || recipientCount != 0 {
+				t.Fatalf("recipient retained import retry: count=%d err=%v", recipientCount, err)
+			}
+			ownerCount, err := owner.links.CountPullFailures(owner.ctx, owner.account.ID)
+			if err != nil || ownerCount != 1 {
+				t.Fatalf("owner import retry was removed: count=%d err=%v", ownerCount, err)
+			}
+		})
+	}
+}
+
 func TestScenario_FailedContactWriteIsNotBlindlyRetried(t *testing.T) {
 	sc := newScenario(t)
 	local, remoteID := sc.linked("Ada", "Lovelace")
@@ -2626,6 +2673,55 @@ type failingPullFailureStore struct {
 type failingRelationshipReadService struct {
 	personService
 	err error
+}
+
+type failingNameMatchService struct {
+	personService
+	err error
+}
+
+func (s *failingNameMatchService) FindByExactName(context.Context, string, string) ([]person.Person, error) {
+	return nil, s.err
+}
+
+func TestScenario_UnlinkedImportFailureDefersNewExportsUntilRecovery(t *testing.T) {
+	sc := newScenario(t)
+	stable, stableID := sc.linked("Grace", "Hopper")
+	sc.account.SyncCursor = ""
+	matching := sc.createLocal("Ada", "Lovelace")
+	unrelated := sc.createLocal("Local", "Only")
+	remoteID := sc.server.seed(googlePerson{Names: []googleName{{GivenName: "Ada", FamilyName: "Lovelace"}}})
+	readErr := errors.New("name lookup unavailable")
+	sc.adapter.people = &failingNameMatchService{personService: sc.people, err: readErr}
+	if err := sc.sync(contactsync.Job{}); err == nil {
+		t.Fatal("expected unresolved import error")
+	}
+	if len(sc.server.all()) != 2 {
+		t.Fatalf("unlinked contacts exported during unresolved import: %+v", sc.server.all())
+	}
+	if !decodeContactSyncCursor(sc.account.SyncCursor).FullPull {
+		t.Fatal("initial export was not retained for retry")
+	}
+	if err := sc.sync(contactsync.Job{PersonID: matching.ID, Kind: contactsync.ChangeKindUpdated}); !errors.Is(err, ErrSyncInProgress) {
+		t.Fatalf("unlinked job should be deferred: %v", err)
+	}
+	before, _ := sc.server.get(stableID)
+	err := sc.sync(contactsync.Job{PersonID: stable.ID, Kind: contactsync.ChangeKindUpdated})
+	after, _ := sc.server.get(stableID)
+	if err != nil || before.ETag == after.ETag {
+		t.Fatalf("unrelated linked contact did not export: err=%v", err)
+	}
+	sc.adapter.people = sc.people
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("retry after name lookup recovery: %v", err)
+	}
+	matchLink, err := sc.links.Get(sc.ctx, sc.account.ID, matching.ID)
+	if err != nil || matchLink.RemoteID != remoteID {
+		t.Fatalf("existing remote contact was not matched: link=%+v err=%v", matchLink, err)
+	}
+	if _, err := sc.links.Get(sc.ctx, sc.account.ID, unrelated.ID); err != nil || len(sc.server.all()) != 3 {
+		t.Fatalf("deferred unrelated contact was not exported: err=%v contacts=%+v", err, sc.server.all())
+	}
 }
 
 func (s *failingRelationshipReadService) ListRelationships(context.Context, uuid.UUID) ([]person.RelationshipView, error) {

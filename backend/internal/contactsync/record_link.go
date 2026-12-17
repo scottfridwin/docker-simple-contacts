@@ -271,6 +271,23 @@ func (r *RecordLinkRepository) HasPullFailure(ctx context.Context, accountID uui
 	return pending, nil
 }
 
+// HasUnlinkedPullFailures reports imports that could still match an unlinked person.
+func (r *RecordLinkRepository) HasUnlinkedPullFailures(ctx context.Context, accountID uuid.UUID) (bool, error) {
+	var pending bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM sync_pull_failures f
+			WHERE f.sync_account_id=$1 AND NOT EXISTS (
+				SELECT 1 FROM sync_record_links l
+				WHERE l.sync_account_id=f.sync_account_id AND l.remote_id=f.remote_id
+			)
+		)`, accountID).Scan(&pending)
+	if err != nil {
+		return false, fmt.Errorf("checking unlinked failed google imports: %w", err)
+	}
+	return pending, nil
+}
+
 // ListPendingMemberships returns contacts requiring another export to this account.
 func (r *RecordLinkRepository) ListPendingMemberships(ctx context.Context, syncAccountID uuid.UUID) ([]PendingMembership, error) {
 	rows, err := r.pool.Query(ctx, `SELECT person_id, contact_synced FROM sync_pending_memberships WHERE sync_account_id=$1 ORDER BY person_id`, syncAccountID)
