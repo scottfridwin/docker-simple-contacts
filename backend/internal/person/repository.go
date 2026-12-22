@@ -259,7 +259,7 @@ func (r *Repository) List(ctx context.Context, params ListParams) ([]Person, int
 
 	var total int
 	countQ := "SELECT COUNT(*) FROM persons WHERE " + whereClause
-	if err := r.pool.QueryRow(ctx, countQ, args...).Scan(&total); err != nil {
+	if err := r.executor(ctx).QueryRow(ctx, countQ, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("counting persons: %w", err)
 	}
 
@@ -279,7 +279,7 @@ func (r *Repository) List(ctx context.Context, params ListParams) ([]Person, int
 		LIMIT $%d OFFSET $%d`, favoriteExpr, whereClause, orderBy, idx, idx+1)
 	args = append(args, limit, offset)
 
-	rows, err := r.pool.Query(ctx, listQ, args...)
+	rows, err := r.executor(ctx).Query(ctx, listQ, args...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("listing persons: %w", err)
 	}

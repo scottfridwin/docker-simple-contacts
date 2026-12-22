@@ -58,6 +58,7 @@ func NewRouter(logger *slog.Logger, svc *person.Service, ready pinger, syncRepo 
 			p.Post("/", h.create)
 			p.Get("/", h.list)
 			p.Get("/deleted", h.listDeleted)
+			p.Get("/export.csv", h.exportCSV)
 			p.Post("/{id}/restore", h.restore)
 			p.Delete("/{id}/permanent", h.permanentDelete)
 			p.Get("/{id}", h.get)

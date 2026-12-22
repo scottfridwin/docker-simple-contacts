@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   updatePerson: vi.fn(),
   updateSyncAccount: vi.fn(),
   deleteSyncAccount: vi.fn(),
+  exportContacts: vi.fn(),
   listRelationships: vi.fn(),
   listShares: vi.fn(),
 }));
@@ -35,6 +36,7 @@ vi.mock('../src/api', async () => {
     updatePerson: mocks.updatePerson,
     updateSyncAccount: mocks.updateSyncAccount,
     deleteSyncAccount: mocks.deleteSyncAccount,
+    exportContacts: mocks.exportContacts,
     listRelationships: mocks.listRelationships,
     listShares: mocks.listShares,
   };
@@ -96,6 +98,36 @@ describe('App sync integration', () => {
     });
     expect(screen.queryByLabelText('filter first name')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('filter last name')).not.toBeInTheDocument();
+  });
+
+  it('downloads the full export independently of the current search', async () => {
+    const blob = new Blob(['csv'], { type: 'text/csv' });
+    mocks.exportContacts.mockResolvedValue(blob);
+    const createURL = vi.fn().mockReturnValue('blob:contacts');
+    const revokeURL = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createURL, configurable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeURL, configurable: true });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    render(<App />);
+    await userEvent.type(screen.getByRole('searchbox', { name: 'Search contacts' }), 'filtered');
+    await userEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
+    await waitFor(() => expect(click).toHaveBeenCalledOnce());
+    expect(mocks.exportContacts).toHaveBeenCalledWith();
+    expect(createURL).toHaveBeenCalledWith(blob);
+    click.mockRestore();
+  });
+
+  it('reports an export failure and lets the user retry', async () => {
+    mocks.exportContacts.mockRejectedValueOnce(new Error('Export unavailable'));
+    render(<App />);
+    await userEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Export unavailable');
+    mocks.exportContacts.mockResolvedValue(new Blob(['csv']));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    await userEvent.click(screen.getByRole('button', { name: 'Retry export' }));
+    await waitFor(() => expect(mocks.exportContacts).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText('Export unavailable')).not.toBeInTheDocument());
+    click.mockRestore();
   });
 
   it('shows public app purpose content when authentication is required', async () => {

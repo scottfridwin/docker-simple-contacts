@@ -21,6 +21,7 @@ type store interface {
 	GetAccessible(ctx context.Context, id uuid.UUID) (*Person, error)
 	GetDeletedByID(ctx context.Context, id uuid.UUID) (*Person, error)
 	List(ctx context.Context, params ListParams) ([]Person, int, error)
+	ExportContacts(ctx context.Context) ([]ExportContact, error)
 	ListDeleted(ctx context.Context, params ListParams) ([]Person, int, error)
 	Update(ctx context.Context, id uuid.UUID, p *Person) (*Person, error)
 	SoftDelete(ctx context.Context, id uuid.UUID) error
@@ -69,6 +70,11 @@ func NewService(repo store, notifier ...syncNotifier) *Service {
 		svc.notifier = notifier[0]
 	}
 	return svc
+}
+
+// ExportContacts returns a consistent snapshot of accessible contacts and relationships.
+func (s *Service) ExportContacts(ctx context.Context) ([]ExportContact, error) {
+	return s.repo.ExportContacts(ctx)
 }
 
 func (s *Service) mutate(ctx context.Context, fn func(context.Context) error) error {

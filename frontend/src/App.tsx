@@ -6,6 +6,7 @@ import {
   createPerson,
   deletePerson,
   deleteSyncAccount,
+  exportContacts,
   getPerson,
   leaveShare,
   listDeletedPersons,
@@ -123,6 +124,8 @@ export default function App() {
   const [syncNowId, setSyncNowId] = useState<string | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [authenticationRequired, setAuthenticationRequired] = useState(false);
@@ -584,6 +587,29 @@ export default function App() {
     }
   };
 
+  const handleExport = async () => {
+    setExporting(true);
+    setExportError(null);
+    try {
+      const blob = await exportContacts();
+      const url = URL.createObjectURL(blob);
+      try {
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'contacts.csv';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch (err) {
+      setExportError(apiErrorMessage(err, 'Failed to export contacts'));
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const hasReconnectIssue = syncAccounts.some(
     (account) => account.status === 'error' || account.status === 'reconnect_required',
   );
@@ -627,6 +653,16 @@ export default function App() {
             {!showDeleted && (
               <button
                 type="button"
+                className="ghost"
+                onClick={() => void handleExport()}
+                disabled={exporting}
+              >
+                {exporting ? 'Exporting...' : 'Export CSV'}
+              </button>
+            )}
+            {!showDeleted && (
+              <button
+                type="button"
                 className="btn-with-icon"
                 onClick={() => setView({ mode: 'create' })}
               >
@@ -649,6 +685,20 @@ export default function App() {
           </div>
         )}
       </header>
+
+      {exportError && (
+        <div className="banner error" role="alert">
+          {exportError}
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => void handleExport()}
+            disabled={exporting}
+          >
+            Retry export
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="banner error" role="alert">
