@@ -213,6 +213,8 @@ A `Person` has:
   city, region, postal_code, country}`)
 - `organization` (optional single object: `{name, title, department}`)
 - `notes` (optional free-text string, max 4096 chars)
+- To clear `nickname`, `pronouns`, `birthdate`, or `notes`, empty the field in
+  the editor or send `null` in a PATCH request. Omitting it leaves it unchanged.
 - `custom_fields` (JSONB map). New keys beginning with
   `contacts_name_presentation` or `real_`, plus the exact keys
   `contacts_sync_metadata`, `contacts_local_id`, `Pronouns`, and

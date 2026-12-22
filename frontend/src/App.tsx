@@ -464,7 +464,13 @@ export default function App() {
         ...(view.mode === 'edit' ? { updated_at: view.person.updated_at } : {}),
       };
       if (view.mode === 'edit') {
-        await updatePerson(view.person.id, payload);
+        await updatePerson(view.person.id, {
+          ...payload,
+          nickname: values.nickname || null,
+          pronouns: values.pronouns || null,
+          birthdate: values.birthdate || null,
+          notes: values.notes || null,
+        });
       } else {
         await createPerson(payload);
       }

@@ -257,6 +257,10 @@ describe('App sync integration', () => {
         annotation: ' Mathematician ',
       }),
     );
+    const sent = JSON.parse(JSON.stringify(mocks.createPerson.mock.calls[0][0]));
+    for (const field of ['nickname', 'pronouns', 'birthdate', 'notes']) {
+      expect(sent).not.toHaveProperty(field);
+    }
   });
 
   it('clears suffix, display name, and annotation when their edit fields are emptied', async () => {
@@ -310,6 +314,69 @@ describe('App sync integration', () => {
           contacts_name_presentation: 'first chunk',
           contacts_name_presentation_1: 'second chunk',
         },
+      }),
+    );
+  });
+
+  it.each([
+    {
+      label: 'clears',
+      clear: true,
+      expected: { nickname: null, pronouns: null, birthdate: null, notes: null },
+    },
+    {
+      label: 'preserves',
+      clear: false,
+      expected: {
+        nickname: 'Countess',
+        pronouns: 'she/her',
+        birthdate: '1815-12-10',
+        notes: 'Mathematician',
+      },
+    },
+  ])('$label optional fields on edit', async ({ clear, expected }) => {
+    const person = {
+      id: 'p1',
+      first_name: 'Ada',
+      middle_names: [],
+      last_name: 'Lovelace',
+      display_name: 'Countess Lovelace',
+      nickname: 'Countess',
+      pronouns: 'she/her',
+      birthdate: '1815-12-10',
+      notes: 'Mathematician',
+      emails: [],
+      phone_numbers: [],
+      addresses: [],
+      custom_fields: {},
+      labels: [],
+      is_favorite: false,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    mocks.listPersons.mockImplementation((params?: { favorite?: boolean }) =>
+      Promise.resolve(
+        params?.favorite
+          ? { data: [], page: 1, page_size: 25, total: 0, total_pages: 0 }
+          : { data: [person], page: 1, page_size: 25, total: 1, total_pages: 1 },
+      ),
+    );
+    mocks.updatePerson.mockResolvedValue(person);
+
+    render(<App />);
+    await userEvent.click(await screen.findByRole('button', { name: /edit/i }));
+    if (clear) {
+      for (const label of ['Nickname', 'Pronouns', 'Birthdate', 'Notes']) {
+        await userEvent.clear(screen.getByLabelText(label));
+      }
+    }
+    await userEvent.click(screen.getByRole('button', { name: /save/i }));
+
+    await waitFor(() => expect(mocks.updatePerson).toHaveBeenCalledTimes(1));
+    expect(mocks.updatePerson.mock.calls[0][1]).toEqual(
+      expect.objectContaining({
+        ...expected,
+        updated_at: person.updated_at,
       }),
     );
   });
