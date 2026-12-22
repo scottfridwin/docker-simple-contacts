@@ -789,6 +789,31 @@ func TestPatchNewFields(t *testing.T) {
 	}
 }
 
+func TestPatchClearsOptionalFields(t *testing.T) {
+	h, store := testRouter()
+	nickname, pronouns, birthdate, notes := "Ace", "they/them", "1990-06-15", "Note"
+	p, _, err := person.NewService(store).Create(context.Background(), person.CreateInput{
+		FirstName: "A", LastName: "B", Nickname: &nickname, Pronouns: &pronouns,
+		Birthdate: &birthdate, Notes: &notes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := doJSON(t, h, http.MethodPatch, "/api/v1/persons/"+p.ID.String(), map[string]any{
+		"nickname": nil, "pronouns": nil, "birthdate": nil, "notes": nil,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var updated person.Person
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Nickname != nil || updated.Pronouns != nil || updated.Birthdate != nil || updated.Notes != nil || updated.DisplayName != "A B" {
+		t.Fatalf("optional fields were not cleared: %+v", updated)
+	}
+}
+
 func TestPatchInvalidCustomField(t *testing.T) {
 	h, store := testRouter()
 	p, _, _ := person.NewService(store).Create(context.Background(), person.CreateInput{FirstName: "A", LastName: "B"})

@@ -1688,6 +1688,48 @@ func TestScenario_ModifyInContacts(t *testing.T) {
 	}
 }
 
+func TestScenario_ClearedOptionalFieldsStayClearedAfterGoogleRoundTrip(t *testing.T) {
+	sc := newScenario(t)
+	local, remoteID := sc.linked("Ada", "Lovelace")
+	nickname, pronouns, birthdate, notes := "Countess", "she/her", "1815-12-10", "Mathematician"
+	populated, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{
+		Nickname: &nickname, NicknameSet: true, Pronouns: &pronouns, PronounsSet: true,
+		Birthdate: &birthdate, BirthdateSet: true, Notes: &notes, NotesSet: true,
+	})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("set fields: validation=%v err=%v", validation, err)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: populated.Snapshot(nil)}); err != nil {
+		t.Fatalf("export populated fields: %v", err)
+	}
+	remote, _ := sc.server.get(remoteID)
+	if len(remote.Nicknames) != 1 || len(remote.Birthdays) != 1 || len(remote.Biographies) != 1 || fieldString(toProviderRecord(remote, nil).Record.Fields, "pronouns") != pronouns {
+		t.Fatalf("fields were not initially exported: %+v", remote)
+	}
+
+	cleared, validation, err := sc.people.Update(sc.ctx, local.ID, person.UpdateInput{
+		NicknameSet: true, PronounsSet: true, BirthdateSet: true, NotesSet: true,
+	})
+	if err != nil || validation.HasErrors() {
+		t.Fatalf("clear fields: validation=%v err=%v", validation, err)
+	}
+	if err := sc.sync(contactsync.Job{PersonID: local.ID, Kind: contactsync.ChangeKindUpdated, Snapshot: cleared.Snapshot(nil)}); err != nil {
+		t.Fatalf("export cleared fields: %v", err)
+	}
+	remote, _ = sc.server.get(remoteID)
+	if len(remote.Nicknames) != 0 || len(remote.Birthdays) != 0 || len(remote.Biographies) != 0 || fieldString(toProviderRecord(remote, nil).Record.Fields, "pronouns") != "" {
+		t.Fatalf("Google fields were not cleared: %+v", remote)
+	}
+	sc.server.setUpdateTime(remoteID, time.Now().Add(time.Hour))
+	if err := sc.sync(contactsync.Job{}); err != nil {
+		t.Fatalf("pull cleared fields: %v", err)
+	}
+	result, err := sc.people.Get(sc.ctx, local.ID)
+	if err != nil || result.Nickname != nil || result.Pronouns != nil || result.Birthdate != nil || result.Notes != nil || result.DisplayName != "Ada Lovelace" {
+		t.Fatalf("cleared fields did not survive round trip: person=%+v err=%v", result, err)
+	}
+}
+
 // TestScenario_CustomFieldsSyncBothWays guards the full bidirectional
 // custom_fields <-> Google userDefined mapping: exporting a local custom
 // field of each supported type (string/number/boolean) produces plain-text

@@ -127,7 +127,14 @@ export interface CreatePersonInput {
   is_favorite?: boolean;
 }
 
-export type UpdatePersonInput = Partial<CreatePersonInput> & {
+export type UpdatePersonInput = Omit<
+  Partial<CreatePersonInput>,
+  'nickname' | 'pronouns' | 'birthdate' | 'notes'
+> & {
+  nickname?: string | null;
+  pronouns?: string | null;
+  birthdate?: string | null;
+  notes?: string | null;
   updated_at?: string;
 };
 
