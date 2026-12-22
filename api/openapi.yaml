@@ -92,6 +92,31 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '422':
           $ref: '#/components/responses/ValidationError'
+  /persons/export.csv:
+    get:
+      summary: Export accessible active contacts as CSV
+      description: >-
+        Exports all active owned and shared contacts, independent of list filters
+        and pagination, from a consistent snapshot. Includes accessible
+        relationships and custom fields but excludes photos and internal sync
+        metadata. The UTF-8 CSV has a BOM. Potential spreadsheet formulas are
+        prefixed with an apostrophe to prevent execution. Digit-only values with
+        leading zeros or more than 15 digits are also prefixed to reduce
+        spreadsheet conversion.
+      operationId: exportPersonsCSV
+      responses:
+        '200':
+          description: CSV attachment with one contact per row
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+            Cache-Control:
+              schema: { type: string }
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        '500':
+          description: The export could not be completed
   /persons/deleted:
     get:
       summary: List deleted persons

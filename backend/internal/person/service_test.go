@@ -21,6 +21,22 @@ type memStore struct {
 	forceDeleteErr error
 }
 
+func (m *memStore) ExportContacts(ctx context.Context) ([]ExportContact, error) {
+	people, _, err := m.List(ctx, ListParams{})
+	if err != nil {
+		return nil, err
+	}
+	result := make([]ExportContact, 0, len(people))
+	for _, p := range people {
+		rels, err := m.ListRelationships(ctx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, ExportContact{Person: p, Relationships: rels})
+	}
+	return result, nil
+}
+
 type storedShare struct {
 	id          uuid.UUID
 	personID    uuid.UUID

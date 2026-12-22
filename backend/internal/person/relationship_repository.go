@@ -183,7 +183,7 @@ func (r *Repository) ListRelationships(ctx context.Context, personID uuid.UUID) 
 
 		ORDER BY created_at ASC`
 
-	rows, err := r.pool.Query(ctx, q, personID, ownerArg)
+	rows, err := r.executor(ctx).Query(ctx, q, personID, ownerArg)
 	if err != nil {
 		return nil, fmt.Errorf("listing relationships: %w", err)
 	}

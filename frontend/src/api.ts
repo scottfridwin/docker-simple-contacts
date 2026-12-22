@@ -126,6 +126,29 @@ export function listPersons(params: ListPersonsParams = {}): Promise<PersonListR
   return request<PersonListResponse>(`/persons${qs ? `?${qs}` : ''}`);
 }
 
+export async function exportContacts(): Promise<Blob> {
+  const res = await fetch(`${API_BASE_URL}/api/v1/persons/export.csv`, {
+    credentials: 'include',
+    headers: { Accept: 'text/csv' },
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new ApiRequestError(
+      res.status,
+      body?.error?.code ?? 'error',
+      body?.error?.message ?? 'Failed to export contacts',
+    );
+  }
+  if (!res.headers.get('content-type')?.toLowerCase().startsWith('text/csv')) {
+    throw new ApiRequestError(
+      res.status,
+      'invalid_response',
+      'The server did not return a CSV file',
+    );
+  }
+  return res.blob();
+}
+
 export function getPerson(id: string): Promise<Person> {
   return request<Person>(`/persons/${id}`);
 }

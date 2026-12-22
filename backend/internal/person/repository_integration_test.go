@@ -318,6 +318,100 @@ func createTestUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, subje
 	return id
 }
 
+func TestExportContactsIncludesAllAccessibleContactsAndRelationships(t *testing.T) {
+	pool := newTestPool(t)
+	repo := NewRepository(pool)
+	ctx := context.Background()
+	suffix := uuid.NewString()
+	owner := createTestUser(t, ctx, pool, "export-owner-"+suffix)
+	viewerSubject := "export-viewer-" + suffix
+	viewer := createTestUser(t, ctx, pool, viewerSubject)
+	ownerCtx := authn.WithUserID(ctx, owner)
+	viewerCtx := authn.WithUserID(ctx, viewer)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, "DELETE FROM persons WHERE owner_id = ANY($1::uuid[])", []uuid.UUID{owner, viewer})
+	})
+	var linkedID uuid.UUID
+	for i := 0; i < 105; i++ {
+		p, err := repo.Create(viewerCtx, &Person{FirstName: fmt.Sprintf("Contact %03d", i), DisplayName: fmt.Sprintf("Contact %03d", i), CustomFields: map[string]any{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			linkedID = p.ID
+		}
+	}
+	shared, err := repo.Create(ownerCtx, &Person{FirstName: "Shared", DisplayName: "Shared", IsFavorite: true, CustomFields: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := repo.Create(ownerCtx, &Person{FirstName: "Private", DisplayName: "Private", CustomFields: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := repo.Create(viewerCtx, &Person{FirstName: "Deleted", CustomFields: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SoftDelete(viewerCtx, deleted.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateShare(ownerCtx, shared.ID, viewerSubject+"@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateRelationship(ownerCtx, shared.ID, RelationshipInput{Type: RelationSpouse, RelatedPersonID: &private.ID}); err != nil {
+		t.Fatal(err)
+	}
+	name := "Free text"
+	if _, err := repo.CreateRelationship(ownerCtx, shared.ID, RelationshipInput{Type: RelationParent, RelatedPersonName: &name}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateRelationship(viewerCtx, shared.ID, RelationshipInput{Type: RelationParent, RelatedPersonID: &linkedID}); err != nil {
+		t.Fatal(err)
+	}
+
+	contacts, err := repo.ExportContacts(viewerCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(contacts) != 106 {
+		t.Fatalf("exported %d contacts, want 106", len(contacts))
+	}
+	var foundShared, foundReverse bool
+	for _, c := range contacts {
+		if c.Person.ID == deleted.ID || c.Person.ID == private.ID {
+			t.Fatalf("inaccessible or deleted contact exported: %s", c.Person.ID)
+		}
+		if c.Person.ID == shared.ID {
+			foundShared = true
+			if c.Person.IsOwner || c.Person.IsFavorite {
+				t.Fatalf("shared viewer status = %+v", c.Person)
+			}
+			if len(c.Relationships) != 2 {
+				t.Fatalf("shared relationships = %+v", c.Relationships)
+			}
+			var freeText, linked bool
+			for _, rel := range c.Relationships {
+				freeText = freeText || (rel.RelatedPersonName == name && rel.Type == RelationParent && rel.RelatedPersonID == nil)
+				linked = linked || (rel.RelatedPersonID != nil && *rel.RelatedPersonID == linkedID && rel.Type == RelationParent)
+			}
+			if !freeText || !linked {
+				t.Fatalf("shared relationships = %+v", c.Relationships)
+			}
+		}
+		if c.Person.ID == linkedID {
+			foundReverse = len(c.Relationships) == 1 && c.Relationships[0].Type == RelationChild &&
+				c.Relationships[0].RelatedPersonID != nil && *c.Relationships[0].RelatedPersonID == shared.ID
+		}
+	}
+	if !foundShared {
+		t.Fatal("shared contact missing")
+	}
+	if !foundReverse {
+		t.Fatal("reverse linked relationship missing")
+	}
+}
+
 type rejectingSyncNotifier struct {
 	delegate *contactsync.Service
 	err      error

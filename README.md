@@ -45,6 +45,22 @@ flowchart LR
 [pgx]: https://github.com/jackc/pgx
 [golang-migrate]: https://github.com/golang-migrate/migrate
 
+## Export contacts
+
+Select **Export CSV** on the contacts page to download all active contacts you
+own or that are shared with you, regardless of the current search or page.
+The UTF-8 CSV opens in Excel and other spreadsheet applications. It contains one
+row per contact, with numbered columns for repeated fields and relationships
+visible to you, and columns for custom fields. Deleted contacts, photos and
+internal sync metadata are not included. Favorite status is specific to the
+viewer. Values that could be interpreted as spreadsheet formulas (including
+phone numbers beginning with `+` or `-`) are prefixed with an apostrophe.
+Digit-only values with leading zeros or more than 15 digits also receive this
+prefix to reduce spreadsheet conversion. The prefix changes the exported text
+and may appear in the spreadsheet. As with other CSV files, spreadsheet
+applications may automatically convert dates and numbers.
+Keep exported files private: they contain your contacts' personal information.
+
 ## Quickstart
 
 ### Option A — Dev container (recommended)

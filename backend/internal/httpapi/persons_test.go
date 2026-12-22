@@ -60,6 +60,9 @@ func (s *errorStore) Create(context.Context, *person.Person) (*person.Person, er
 func (s *errorStore) List(context.Context, person.ListParams) ([]person.Person, int, error) {
 	return nil, 0, s.err
 }
+func (s *errorStore) ExportContacts(context.Context) ([]person.ExportContact, error) {
+	return nil, s.err
+}
 func (s *errorStore) ListDeleted(context.Context, person.ListParams) ([]person.Person, int, error) {
 	return nil, 0, s.err
 }
@@ -75,6 +78,22 @@ func (s *errorStore) HardDelete(context.Context, uuid.UUID) error { return s.err
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{items: make(map[uuid.UUID]*person.Person)}
+}
+
+func (f *fakeStore) ExportContacts(ctx context.Context) ([]person.ExportContact, error) {
+	people, _, err := f.List(ctx, person.ListParams{})
+	if err != nil {
+		return nil, err
+	}
+	result := make([]person.ExportContact, 0, len(people))
+	for _, p := range people {
+		rels, err := f.ListRelationships(ctx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, person.ExportContact{Person: p, Relationships: rels})
+	}
+	return result, nil
 }
 
 func (f *fakeStore) GetPhoto(_ context.Context, personID uuid.UUID) ([]byte, string, string, *time.Time, error) {
